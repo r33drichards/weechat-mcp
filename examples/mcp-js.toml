@@ -1,0 +1,74 @@
+# Use a dedicated mcp-js stdio process for a single trusted Codex user.
+# Supply WEECHAT_MCP_TOKEN to that process. Change the origin below as well
+# if you edit the endpoint. Use HTTPS for a remote bridge.
+mcp_stubs = false
+heap_store = "none"
+
+[[mcp_servers]]
+name = "weechat"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+auth = { type = "bearer", bearer_env = "WEECHAT_MCP_TOKEN" }
+
+# Allow only the four subscription tools and one inbox.
+[policies.mcp_tools]
+pre = [{ url = '''inline:js:function pre(i) {
+  const allowed = ["set", "list", "toggle", "remove"].map(s => "weechat_subscription_" + s)
+  return {allow: i.server === "weechat" && allowed.includes(i.tool) &&
+                 i.arguments?.inbox === "codex"}
+}''' }]
+
+[policies.mcp_proxy]
+pre = [{ url = '''inline:js:function pre(i) {
+  if (i.server !== "weechat" || !["mcp", "js"].includes(i.surface)) return {allow:false}
+  if (i.surface === "mcp" && i.caller?.transport !== "stdio") return {allow:false}
+  if (i.method === "events/list") return {allow: !i.name || i.name === "message.created"}
+  if (i.method === "events/stream") {
+    return {allow: i.name === "message.created" && (!i.arguments || i.arguments.inbox === "codex")}
+  }
+  return {allow: ["tools/call","tools/list"].includes(i.method) &&
+                 (!i.name || i.name.startsWith("weechat_subscription_"))}
+}''' }]
+
+[policies.console]
+pre = [{ url = "inline:js:function pre(i) { return {allow: i.level === 0} }" }]
+
+# Local stdio, mcp-js execution worker and storage. The bridge credential
+# can be read only for the configured source and origin.
+[policies.service]
+pre = [{ url = '''inline:js:function pre({caller, operation: op, metadata: m}) {
+  if (caller !== "service") return {allow:false}
+  const origin = "http://127.0.0.1:8000"
+  if (op === "identity.readCredential") {
+    return {allow: m.server === "weechat" && m.origin === origin &&
+            m.reference === "WEECHAT_MCP_TOKEN" && m.action === "read"}
+  }
+  if (op === "mcp.connect") {
+    return {allow: (m.server === "weechat" && m.transport === "http" && m.origin === origin) ||
+                   (m.server === "execution-worker" && m.transport === "stdio")}
+  }
+  if (op === "mcp.attachCredential") return {allow: m.server === "weechat"}
+  if (op === "mcp.proxy") return {allow: m.server === "weechat" &&
+    ["events/stream", "events/list", "tools/call", "tools/list"].includes(m.method)}
+  if (op === "mcp.call") return {allow: m.server === "execution-worker" ||
+    (m.server === "weechat" && m.tool.startsWith("weechat_subscription_"))}
+  if (["mcp.discover","mcp.send","mcp.receive"].includes(op)) {
+    return {allow: ["weechat","execution-worker"].includes(m.server)}
+  }
+  if (["file","cache","sled","sqlite"].includes(m.backend) &&
+      ["storageOpen","blobRead","blobWrite","blobDelete","blobList","blobScope",
+       "blobCollect","blobLease","metadataGet","metadataPut","metadataDelete",
+       "metadataScan","metadataCompareAndSwap","metadataGenerateId","metadataTreeNames",
+       "metadataFlush"].includes(op)) return {allow:true}
+  return {allow: [
+    "transport.read","transport.write","transport.flush","transport.close",
+    "transport.request","transport.respond","diagnostics.log","diagnostics.status",
+    "runtime.environment","runtime.executable","runtime.signal","runtime.entropy",
+    "worker_prepare","worker_launch","worker_request","worker_response",
+    "worker_read","worker_write","execution.register","execution.read","execution.persist",
+    "execution.list","execution.retention","execution.evict","execution.collect",
+    "console.persist","console.read","artifact.open","artifact.grants",
+    "ownerRead","ownerClaim","ownerFlush","session.append","session.list","session.read",
+    "session.fork","session.retention","session.flush"
+  ].includes(op)}
+}''' }]

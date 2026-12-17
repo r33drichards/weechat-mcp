@@ -54,6 +54,16 @@ class ListEventsParams(_EventParams):
     cursor: str | None = None
 
 
+class StreamEventParams(_EventParams):
+    name: str
+    arguments: dict[str, Any]
+    # Inbox checkpoints belong to the authenticated owner on the bridge.
+    # A proxy can spell "start now" as either an absent cursor or explicit null.
+    cursor: None = None
+    max_age_ms: int | None = Field(default=None, alias="maxAgeMs", ge=0)
+    heartbeat_ms: int | None = Field(default=None, alias="heartbeatMs", gt=0)
+
+
 class RecoveryOptions(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
@@ -97,9 +107,13 @@ class EventResult(types.Result):
 class _EventProtocolBoundary:
     """Keep credentials out of FastMCP hooks and retain events discovery."""
 
+    def __init__(self, *, streams):
+        self.streams = streams
+
     async def __call__(self, ctx, call_next):
         params_type = {
             "events/list": ListEventsParams,
+            "events/stream": StreamEventParams,
             "events/subscribe": SubscribeEventParams,
             "events/unsubscribe": UnsubscribeEventParams,
         }.get(ctx.method)
@@ -125,10 +139,18 @@ class _EventProtocolBoundary:
                 **result.get("capabilities", {}),
                 "events": {},
             }
+            if self.streams:
+                capabilities = result["capabilities"]
+                capabilities["extensions"] = {
+                    **(capabilities.get("extensions") or {}),
+                    "io.modelcontextprotocol/events": {},
+                }
         return result
 
 
-def install_event_protocol(server, manager, principal_provider: Callable[[], str]):
+def install_event_protocol(
+    server, manager, principal_provider: Callable[[], str], streams=None
+):
     """Register owner-scoped event methods on an existing authenticated server.
 
     ``manager`` supplies async ``list_events(owner, cursor)``,
@@ -152,6 +174,13 @@ def install_event_protocol(server, manager, principal_provider: Callable[[], str
         try:
             if operation == "list":
                 payload = await manager.list_events(principal, cursor=params.cursor)
+                if streams is not None:
+                    payload = {
+                        **payload,
+                        "events": [
+                            streams.catalog(event) for event in payload["events"]
+                        ],
+                    }
             else:
                 arguments = params.model_dump(
                     by_alias=True, exclude_unset=True, exclude={"meta"}
@@ -187,10 +216,39 @@ def install_event_protocol(server, manager, principal_provider: Callable[[], str
     lowlevel.add_request_handler(
         "events/unsubscribe", UnsubscribeEventParams, unsubscribe
     )
+    if streams is not None:
+        from event_streams import install_subscription_tools
+
+        async def stream(ctx, params):
+            meta = {"io.modelcontextprotocol/subscriptionId": ctx.request_id}
+
+            async def send(phase, payload):
+                await ctx.session.send_notification(
+                    types.Notification[dict[str, Any], str](
+                        method=f"notifications/events/{phase}",
+                        params={**payload, "_meta": meta},
+                    ),
+                    related_request_id=ctx.request_id,
+                )
+
+            principal = owner()
+            try:
+                await streams.stream(principal, params.name, params.arguments, send)
+                return EventResult(_meta=meta)
+            except EventError as error:
+                raise MCPError(error.code, error.message) from None
+            except Exception:
+                raise MCPError(-32603, "Event stream failed") from None
+
+        lowlevel.add_request_handler("events/stream", StreamEventParams, stream)
+        install_subscription_tools(server, streams, owner)
+
     # Outermost: FastMCP also reparses discover responses into its own closed
     # capability model. Inserting before that boundary preserves the extra
     # capability without monkeypatching global SDK schemas or any core method.
     if not any(
         isinstance(item, _EventProtocolBoundary) for item in lowlevel.middleware
     ):
-        lowlevel.middleware.insert(0, _EventProtocolBoundary())
+        lowlevel.middleware.insert(
+            0, _EventProtocolBoundary(streams=streams is not None)
+        )

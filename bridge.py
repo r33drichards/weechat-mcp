@@ -218,7 +218,22 @@ def http_settings(env):
     }
 
 
-def create_server(backend, auth=None, event_manager=None, event_principal=None):
+def create_server(
+    backend,
+    auth=None,
+    event_manager=None,
+    event_principal=None,
+    *,
+    stream_events=None,
+    agent_subscriptions=None,
+):
+    from event_streams import resolve_stream_settings
+
+    stream_events, agent_subscriptions = resolve_stream_settings(
+        event_manager is not None,
+        stream_events=stream_events,
+        agent_subscriptions=agent_subscriptions,
+    )
     server = FastMCP(
         "weechat-mcp",
         version="0.1.0",
@@ -255,10 +270,27 @@ def create_server(backend, auth=None, event_manager=None, event_principal=None):
 
         if event_principal is None:
             raise ValueError("Events require an authenticated principal provider")
-        install_event_protocol(server, event_manager, event_principal)
-        backend.on_buffer_updated = lambda uri: event_manager.notify(
-            unquote(uri.removeprefix("weechat://buffer/"))
-        )
+        streams = None
+        if stream_events:
+            from event_streams import EventStreams
+
+            streams = EventStreams(event_manager, managed=agent_subscriptions)
+
+            def disconnect():
+                handler.close()
+                streams.close()
+
+            backend.on_disconnect = disconnect
+
+        install_event_protocol(server, event_manager, event_principal, streams)
+
+        def notify(uri):
+            channel = unquote(uri.removeprefix("weechat://buffer/"))
+            event_manager.notify(channel)
+            if streams is not None:
+                streams.notify(channel)
+
+        backend.on_buffer_updated = notify
     return server
 
 
@@ -320,6 +352,9 @@ async def main():
     if transport not in ("stdio", "http"):
         raise ValueError("MCP_TRANSPORT must be stdio or http")
     auth, settings = http_settings(os.environ) if transport == "http" else (None, {})
+    from event_streams import stream_settings
+
+    stream_events, agent_subscriptions = stream_settings(os.environ)
     events = event_settings(os.environ, auth, transport)
     tcp = len(sys.argv) == 3 and sys.argv[1] == "--loopback-port"
     if not tcp and len(sys.argv) != 2:
@@ -347,7 +382,12 @@ async def main():
                 path, backend, lambda value: value == owner, judge=JevFilter.from_env()
             )
         server = create_server(
-            backend, auth=auth, event_manager=event_manager, event_principal=principal
+            backend,
+            auth=auth,
+            event_manager=event_manager,
+            event_principal=principal,
+            stream_events=stream_events,
+            agent_subscriptions=agent_subscriptions,
         )
         if event_manager is not None:
             event_manager.start()

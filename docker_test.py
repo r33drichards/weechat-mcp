@@ -261,6 +261,78 @@ class IRCObserver:
         await self.writer.wait_closed()
 
 
+async def exercise_event_stream(sdk, http, url, observer):
+    # Use a real tool call to save a watch, then a long-lived raw MCP request
+    # so we can check the notification's exact method and request correlation.
+    key = {"inbox": "test", "id": "mentions"}
+    result = await sdk.call_tool(
+        "weechat_subscription_set",
+        {
+            **key,
+            "channel_id": BUFFER,
+            "trigger": "mention",
+            "nick": "dockertest",
+        },
+    )
+    assert not result.is_error
+    inbound = "dockertest: stream-" + secrets.token_hex(8)
+    request = {
+        "jsonrpc": "2.0",
+        "id": "watch",
+        "method": "events/stream",
+        "params": {
+            "name": "message.created",
+            "arguments": {"inbox": "test"},
+            "cursor": None,
+            "heartbeatMs": 15000,
+            "maxAgeMs": 0,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "stream-test",
+                    "version": "1",
+                },
+            },
+        },
+    }
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": PROTOCOL,
+        "MCP-Method": "events/stream",
+        "MCP-Name": "message.created",
+    }
+    with anyio.fail_after(15):
+        async with http.stream("POST", url, headers=headers, json=request) as response:
+            response.raise_for_status()
+            active = False
+            async for line in response.aiter_lines():
+                if not line.startswith("data:") or not line[5:].strip():
+                    continue
+                frame = json.loads(line[5:])
+                params = frame["params"]
+                assert (
+                    params["_meta"]["io.modelcontextprotocol/subscriptionId"] == "watch"
+                )
+                if frame["method"] == "notifications/events/active":
+                    assert params["cursor"] is None and not params["truncated"]
+                    assert params["heartbeatMs"] == 20000
+                    active = True
+                    await observer.send("PRIVMSG #wchat :unrelated message")
+                    await observer.send("PRIVMSG #wchat :" + inbound)
+                elif frame["method"] == "notifications/events/event":
+                    assert active and params["name"] == "message.created"
+                    assert params["cursor"] is None
+                    assert params["data"]["channel_id"] == BUFFER
+                    assert params["data"]["text"] == inbound
+                    break
+            else:
+                raise AssertionError("Stream ended before the IRC mention")
+    result = await sdk.call_tool("weechat_subscription_remove", key)
+    assert not result.is_error
+    print("HTTP_SAVED_MCP_EVENT_STREAM_IRC_MENTION_OK", flush=True)
+
+
 async def exercise(irc_port, http_port, token, processes):
     await wait_port(irc_port, processes)
     await wait_port(http_port, processes)
@@ -400,6 +472,7 @@ async def exercise(irc_port, http_port, token, processes):
                 # connection usable for a new read, rather than wedging it.
                 await sdk.read_resource(uri)
                 print("HTTP_LISTEN_CLOSE_AND_SUBSEQUENT_READ_OK", flush=True)
+                await exercise_event_stream(sdk, http, url, observer)
     finally:
         if runner is not None:
             runner.close()
@@ -493,6 +566,12 @@ def main():
         settings["MCP_AUTH_TOKEN"] = token
     with tempfile.TemporaryDirectory(prefix="weechat-docker-test-") as directory:
         work = Path(directory)
+        settings.update(
+            MCP_EVENTS_DB=str(work / "events.sqlite")
+            if args.host
+            else "/tmp/stream-test/events.sqlite",
+            MCP_EVENTS_OWNER="docker-test",
+        )
         processes = Processes(work)
         try:
             processes.launch(
@@ -509,6 +588,9 @@ def main():
             )
             anyio.run(wait_port, irc_port, processes)
             env = dict(os.environ, **settings)
+            # Exercise default discovery, streaming and agent tools in both auth modes.
+            env.pop("MCP_EVENT_STREAMS", None)
+            env.pop("MCP_AGENT_SUBSCRIPTIONS", None)
             env.pop("WEECHAT_MCP_LOOPBACK_PORT", None)
             if args.railway_private:
                 env.pop("MCP_AUTH_TOKEN", None)

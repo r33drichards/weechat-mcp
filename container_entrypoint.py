@@ -212,11 +212,16 @@ def stop(process):
 
 
 def run():
+    from event_streams import stream_settings
+
+    stream_events, _ = stream_settings(os.environ)
     managed = managed_settings(os.environ)
     configuration(os.environ)  # Validate before touching storage or privileges.
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
     if transport not in ("stdio", "http"):
         raise ValueError("MCP_TRANSPORT must be stdio or http")
+    if stream_events and transport != "http":
+        raise ValueError("Event streams require authenticated HTTP")
     if transport == "http":
         from bridge import event_settings, http_settings
 

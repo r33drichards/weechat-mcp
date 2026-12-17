@@ -6,6 +6,7 @@
 !mcp_events.py
 !jev_filter.py
 !event_protocol.py
+!event_streams.py
 !event_webhooks.py
 !command_manifest.py
 !weechat_mcp.py
