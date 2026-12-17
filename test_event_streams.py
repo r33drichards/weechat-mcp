@@ -226,6 +226,61 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.streams.list_watches("owner", "codex")[0]["truncated"])
         await self.stop(task)
 
+    async def test_native_retention_gap_on_restart_keeps_first_retained_line(self):
+        self.backend.message(1001)
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        await self.manager.close()
+        # The remaining lines fit in a single page, so no snapshot eviction.
+        self.backend.snapshots[CHANNEL].update(lines=[], native_retained_from=2000)
+        self.backend.message(2001, "retained")
+        self.open()
+        task = await self.listen()
+        self.assertTrue((await self.receive("active"))["truncated"])
+        self.assertEqual((await self.receive("event"))["data"]["text"], "retained")
+        await self.stop(task)
+        await self.manager.close()
+        self.open()
+        self.assertTrue(self.streams.list_watches("owner", "codex")[0]["truncated"])
+        task = await self.listen()
+        await self.stop(task)
+        self.assertTrue(self.frames.empty())
+
+    async def test_legacy_watch_keeps_cursor_and_checks_retention_after_upgrade(self):
+        self.backend.message(1001)
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.manager.db.execute(
+            "ALTER TABLE stream_watches DROP COLUMN seen_native_line"
+        )
+        await self.manager.close()
+        self.backend.snapshots[CHANNEL].update(lines=[], native_retained_from=2000)
+        self.backend.message(2001, "retained")
+        self.open()
+        task = await self.listen()
+        self.assertTrue((await self.receive("active"))["truncated"])
+        self.assertEqual((await self.receive("event"))["data"]["text"], "retained")
+        await self.stop(task)
+
+    async def test_first_sparse_id_after_empty_start_is_not_a_gap(self):
+        snapshot = self.backend.snapshots[CHANNEL]
+        snapshot["last_assigned_id"] = 500
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        await self.manager.close()
+        self.open()
+        snapshot["native_retained_from"] = 1000000
+        self.backend.message(1000001, "first")
+        task = await self.listen()
+        self.assertEqual((await self.receive("event"))["data"]["text"], "first")
+        self.assertFalse(self.streams.list_watches("owner", "codex")[0]["truncated"])
+        await self.stop(task)
+        await self.manager.close()
+        self.open()
+        snapshot.update(lines=[], native_retained_from=2000000)
+        self.backend.message(2000001, "later")
+        task = await self.listen()
+        self.assertTrue((await self.receive("active"))["truncated"])
+        self.assertEqual((await self.receive("event"))["data"]["text"], "later")
+        await self.stop(task)
+
     async def test_heartbeat_reconciles_missed_buffer_update_after_outage(self):
         await self.streams.put("owner", "codex", "news", MESSAGES)
         self.backend.message(1, "after reconnect")

@@ -138,6 +138,19 @@ def matches(arguments, line, own_nick):
     )
 
 
+def native_retention_gap(snapshot, position, seen_native_line):
+    # Native IDs may be sparse timestamps. Do not infer loss on the first
+    # arrival after an empty opt-in. Later loss is conservative when the saved
+    # position no longer reaches the oldest retained native ID.
+    retained_from = snapshot.get("native_retained_from")
+    return (
+        seen_native_line
+        and position > 0
+        and retained_from is not None
+        and retained_from > position
+    )
+
+
 def message_event(channel, snapshot, line, clock):
     """Give the same native IRC line the same identity on every delivery transport."""
     seq = line["sequence"]
@@ -952,19 +965,10 @@ class EventManager:
             last_assigned = snapshot.get("last_assigned_id")
             if isinstance(last_assigned, int):
                 high = max(high, last_assigned + 1)
-        retained_from = snapshot.get("native_retained_from")
         truncated = (
             not same_epoch
             or snapshot.get("evicted_through", 0) > high
-            # Native IDs may be sparse timestamps. Do not infer loss on the
-            # first arrival after an empty opt-in; later loss is conservative
-            # when the saved position no longer reaches native retention.
-            or (
-                row["seen_native_line"]
-                and high > 0
-                and retained_from is not None
-                and retained_from > high
-            )
+            or native_retention_gap(snapshot, high, row["seen_native_line"])
         )
         if truncated:
             reason = (

@@ -19,6 +19,7 @@ from mcp_events import (
     canonical,
     matches,
     message_event,
+    native_retention_gap,
 )
 
 LABEL = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
@@ -83,6 +84,7 @@ class Watch:
     arguments: dict
     epoch: str
     position: int
+    seen_native_line: bool
     revision: str | None = None
     truncated: bool = False
 
@@ -111,10 +113,18 @@ class EventStreams:
                         owner TEXT NOT NULL, inbox TEXT NOT NULL, id TEXT NOT NULL,
                         arguments TEXT NOT NULL, enabled INTEGER NOT NULL,
                         epoch TEXT NOT NULL, position INTEGER NOT NULL,
+                        seen_native_line INTEGER NOT NULL DEFAULT 0,
                         revision TEXT UNIQUE NOT NULL, truncated INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY(owner, inbox, id)
                     )
                 """)
+                columns = self.db.execute("PRAGMA table_info(stream_watches)")
+                if "seen_native_line" not in {column["name"] for column in columns}:
+                    # Older watches lack evidence of an empty baseline. Check
+                    # their nonzero positions conservatively on next delivery.
+                    self.db.execute(
+                        "ALTER TABLE stream_watches ADD COLUMN seen_native_line INTEGER NOT NULL DEFAULT 1"
+                    )
                 for row in self.db.execute(
                     "SELECT DISTINCT owner FROM stream_watches"
                 ).fetchall():
@@ -192,13 +202,21 @@ class EventStreams:
                 raise EventError(-32602, "Saved subscription limit reached")
             self.db.execute(
                 """
-                INSERT INTO stream_watches(owner,inbox,id,arguments,enabled,epoch,position,revision)
-                VALUES(?,?,?,?,1,?,?,?)
+                INSERT INTO stream_watches(owner,inbox,id,arguments,enabled,epoch,position,seen_native_line,revision)
+                VALUES(?,?,?,?,1,?,?,?,?)
                 ON CONFLICT(owner,inbox,id) DO UPDATE SET arguments=excluded.arguments,
                     epoch=excluded.epoch, position=excluded.position,
+                    seen_native_line=excluded.seen_native_line,
                     revision=excluded.revision, truncated=0
                 """,
-                (*key, serialized, snapshot["epoch"], _tip(snapshot), uuid4().hex),
+                (
+                    *key,
+                    serialized,
+                    snapshot["epoch"],
+                    _tip(snapshot),
+                    bool(snapshot["lines"]),
+                    uuid4().hex,
+                ),
             )
         self._changed(owner, inbox)
 
@@ -217,16 +235,18 @@ class EventStreams:
                 json.loads(row["arguments"])["channel_id"]
             )
             epoch, position = snapshot["epoch"], _tip(snapshot)
+            seen = bool(snapshot["lines"])
         else:
             epoch, position = row["epoch"], row["position"]
+            seen = row["seen_native_line"]
         self.manager._owner(owner)
         with self.db:
             result = self.db.execute(
                 """
-                UPDATE stream_watches SET enabled=?,epoch=?,position=?,revision=?,truncated=0
+                UPDATE stream_watches SET enabled=?,epoch=?,position=?,seen_native_line=?,revision=?,truncated=0
                 WHERE revision=?
                 """,
-                (enabled, epoch, position, uuid4().hex, row["revision"]),
+                (enabled, epoch, position, seen, uuid4().hex, row["revision"]),
             )
             if result.rowcount != 1:
                 raise EventError(-32602, "Saved subscription changed during update")
@@ -260,6 +280,7 @@ class EventStreams:
                 json.loads(row["arguments"]),
                 row["epoch"],
                 row["position"],
+                bool(row["seen_native_line"]),
                 row["revision"],
                 bool(row["truncated"]),
             )
@@ -277,7 +298,7 @@ class EventStreams:
 
     def _save(self, watches):
         updates = [
-            (w.epoch, w.position, w.truncated, w.revision)
+            (w.epoch, w.position, w.seen_native_line, w.truncated, w.revision)
             for w in watches
             if w.revision is not None
         ]
@@ -285,7 +306,7 @@ class EventStreams:
             return
         with self.db:
             self.db.executemany(
-                "UPDATE stream_watches SET epoch=?,position=?,truncated=? WHERE revision=?",
+                "UPDATE stream_watches SET epoch=?,position=?,seen_native_line=?,truncated=? WHERE revision=?",
                 updates,
             )
 
@@ -319,9 +340,14 @@ class EventStreams:
                 if snapshot["epoch"] != rule.epoch:
                     gap = rule.truncated = True
                     rule.epoch, rule.position = snapshot["epoch"], _tip(snapshot)
-                elif evicted > rule.position:
+                    rule.seen_native_line = False
+                elif evicted > rule.position or native_retention_gap(
+                    snapshot, rule.position, rule.seen_native_line
+                ):
                     gap = rule.truncated = True
-                    rule.position = evicted
+                    rule.position = max(rule.position, evicted)
+                if snapshot["lines"]:
+                    rule.seen_native_line = True
             if gap:
                 await send("active", _activation(truncated=True))
                 self.manager._owner(listener.owner)
@@ -373,7 +399,14 @@ class EventStreams:
             if inbox is None:
                 listener.channels.add(arguments["channel_id"])
                 snapshot = await self.manager._history(arguments["channel_id"])
-                direct.append(Watch(arguments, snapshot["epoch"], _tip(snapshot)))
+                direct.append(
+                    Watch(
+                        arguments,
+                        snapshot["epoch"],
+                        _tip(snapshot),
+                        bool(snapshot["lines"]),
+                    )
+                )
             self.manager._owner(owner)
             await send("active", _activation(truncated=False))
             loop = asyncio.get_running_loop()

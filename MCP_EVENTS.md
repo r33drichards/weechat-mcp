@@ -154,8 +154,11 @@ active listener. The server accepts up to 64 streams in total.
   matching multiple watches in one inbox is emitted once per scan.
 - SQLite saves the filter, enabled state and last processed position. After
   reconnect the bridge checks the newest native snapshot for unseen lines.
-  A change of buffer identity resets the baseline to the current tip. Eviction
-  or an identity change sets `truncated` in the list result. The stream has
+  A change of buffer identity resets the baseline to the current tip. Eviction,
+  an identity change or a saved position older than native retention sets
+  `truncated` in the list result. The bridge still delivers the retained tail
+  in the same buffer lifetime. A first arrival after an empty baseline can
+  have a sparse native ID without signaling a gap. The stream has
   no durable payload queue or client acknowledgments. A position advances
   after handing the notification to the transport. A crash or lost connection
   can duplicate or lose a message. Use `eventId` for deduplication.
