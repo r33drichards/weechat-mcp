@@ -283,6 +283,9 @@ async def exercise_event_stream(sdk, http, url, observer):
         "params": {
             "name": "message.created",
             "arguments": {"inbox": "test"},
+            "cursor": None,
+            "heartbeatMs": 15000,
+            "maxAgeMs": 0,
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": PROTOCOL,
                 "io.modelcontextprotocol/clientCapabilities": {},
@@ -297,6 +300,7 @@ async def exercise_event_stream(sdk, http, url, observer):
         "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": PROTOCOL,
         "MCP-Method": "events/stream",
+        "MCP-Name": "message.created",
     }
     with anyio.fail_after(15):
         async with http.stream("POST", url, headers=headers, json=request) as response:
@@ -311,11 +315,14 @@ async def exercise_event_stream(sdk, http, url, observer):
                     params["_meta"]["io.modelcontextprotocol/subscriptionId"] == "watch"
                 )
                 if frame["method"] == "notifications/events/active":
+                    assert params["cursor"] is None and not params["truncated"]
+                    assert params["heartbeatMs"] == 20000
                     active = True
                     await observer.send("PRIVMSG #wchat :unrelated message")
                     await observer.send("PRIVMSG #wchat :" + inbound)
                 elif frame["method"] == "notifications/events/event":
                     assert active and params["name"] == "message.created"
+                    assert params["cursor"] is None
                     assert params["data"]["channel_id"] == BUFFER
                     assert params["data"]["text"] == inbound
                     break

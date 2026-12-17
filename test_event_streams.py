@@ -82,7 +82,10 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.streams.stream("owner", EVENT_NAME, arguments, self.send)
         )
         self.tasks.append(task)
-        await self.receive("active")
+        active = await self.receive("active")
+        self.assertIsNone(active["cursor"])
+        self.assertFalse(active["truncated"])
+        self.assertGreater(active["heartbeatMs"], 0)
         return task
 
     async def stop(self, task):
@@ -101,6 +104,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.backend.message(5, "hello @CODEX")
         self.streams.notify(CHANNEL)
         event = await self.receive("event")
+        self.assertIsNone(event["cursor"])
         self.assertEqual(event["name"], EVENT_NAME)
         self.assertEqual(
             event["data"],
@@ -114,7 +118,8 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event["eventId"].startswith("evt_"))
         self.streams.close()
         await asyncio.wait_for(task, 3)
-        await self.receive("terminated")
+        terminated = await self.receive("terminated")
+        self.assertEqual(terminated["error"]["code"], -32603)
         self.assertFalse(self.streams.listeners)
 
     async def test_restart_replays_only_retained_unseen_messages_once_per_inbox(self):
@@ -204,6 +209,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.backend.snapshots[CHANNEL]["epoch"] = "new"
         self.backend.message(1, "unknown history")
         task = await self.listen()
+        self.assertTrue((await self.receive("active"))["truncated"])
         self.backend.message(2, "current")
         self.streams.notify(CHANNEL)
         self.assertEqual((await self.receive("event"))["data"]["text"], "current")
@@ -215,6 +221,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.backend.snapshots[CHANNEL]["evicted_through"] = 4
         self.backend.message(5, "retained")
         task = await self.listen()
+        self.assertTrue((await self.receive("active"))["truncated"])
         self.assertEqual((await self.receive("event"))["data"]["text"], "retained")
         self.assertTrue(self.streams.list_watches("owner", "codex")[0]["truncated"])
         await self.stop(task)
@@ -226,7 +233,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.backend, "request", side_effect=ConnectionError):
                 task = await self.listen()
                 self.assertEqual(len(self.streams.list_watches("owner", "codex")), 1)
-            await self.receive("heartbeat")
+            self.assertEqual(await self.receive("heartbeat"), {"cursor": None})
             self.assertEqual(
                 (await self.receive("event"))["data"]["text"], "after reconnect"
             )
@@ -333,8 +340,16 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_and_tools_are_opt_in(self):
         for streams, managed in [(False, False), (True, False), (True, True)]:
             async with Client(self.server(streams, managed)) as client:
+                info = await client.session.send_discover("2026-07-28")
+                self.assertEqual(
+                    "io.modelcontextprotocol/events"
+                    in info["capabilities"].get("extensions", {}),
+                    streams,
+                )
                 event = (await request(client, "events/list", {}))["events"][0]
-                self.assertEqual("stream" in event["delivery"], streams)
+                self.assertEqual(
+                    event["delivery"], ["webhook", "push"] if streams else ["webhook"]
+                )
                 self.assertEqual("inbox" in str(event["inputSchema"]), managed)
                 tools = {
                     t.name
@@ -360,6 +375,23 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                             ),
                             3,
                         )
+
+    async def test_reject_invalid_stream_options(self):
+        async with Client(self.server(True, True)) as client:
+            for options in (
+                {"heartbeatMs": 0},
+                {"maxAgeMs": -1},
+                {"cursor": "not-a-bridge-checkpoint"},
+            ):
+                with self.subTest(options=options), self.assertRaises(MCPError):
+                    await asyncio.wait_for(
+                        request(
+                            client,
+                            "events/stream",
+                            {"name": EVENT_NAME, "arguments": INBOX, **options},
+                        ),
+                        3,
+                    )
 
     async def test_tools_use_verified_owner_and_persist_between_clients(self):
         server = self.server(True, True)

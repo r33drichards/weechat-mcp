@@ -57,6 +57,11 @@ class ListEventsParams(_EventParams):
 class StreamEventParams(_EventParams):
     name: str
     arguments: dict[str, Any]
+    # Inbox checkpoints belong to the authenticated owner on the bridge.
+    # A proxy can spell "start now" as either an absent cursor or explicit null.
+    cursor: None = None
+    max_age_ms: int | None = Field(default=None, alias="maxAgeMs", ge=0)
+    heartbeat_ms: int | None = Field(default=None, alias="heartbeatMs", gt=0)
 
 
 class RecoveryOptions(BaseModel):
@@ -102,6 +107,9 @@ class EventResult(types.Result):
 class _EventProtocolBoundary:
     """Keep credentials out of FastMCP hooks and retain events discovery."""
 
+    def __init__(self, *, streams):
+        self.streams = streams
+
     async def __call__(self, ctx, call_next):
         params_type = {
             "events/list": ListEventsParams,
@@ -131,6 +139,12 @@ class _EventProtocolBoundary:
                 **result.get("capabilities", {}),
                 "events": {},
             }
+            if self.streams:
+                capabilities = result["capabilities"]
+                capabilities["extensions"] = {
+                    **(capabilities.get("extensions") or {}),
+                    "io.modelcontextprotocol/events": {},
+                }
         return result
 
 
@@ -206,8 +220,9 @@ def install_event_protocol(
         from event_streams import install_subscription_tools
 
         async def stream(ctx, params):
+            meta = {"io.modelcontextprotocol/subscriptionId": ctx.request_id}
+
             async def send(phase, payload):
-                meta = {"io.modelcontextprotocol/subscriptionId": ctx.request_id}
                 await ctx.session.send_notification(
                     types.Notification[dict[str, Any], str](
                         method=f"notifications/events/{phase}",
@@ -219,7 +234,7 @@ def install_event_protocol(
             principal = owner()
             try:
                 await streams.stream(principal, params.name, params.arguments, send)
-                return EventResult()
+                return EventResult(_meta=meta)
             except EventError as error:
                 raise MCPError(error.code, error.message) from None
             except Exception:
@@ -234,4 +249,6 @@ def install_event_protocol(
     if not any(
         isinstance(item, _EventProtocolBoundary) for item in lowlevel.middleware
     ):
-        lowlevel.middleware.insert(0, _EventProtocolBoundary())
+        lowlevel.middleware.insert(
+            0, _EventProtocolBoundary(streams=streams is not None)
+        )

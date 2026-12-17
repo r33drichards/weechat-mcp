@@ -33,6 +33,14 @@ MAX_STREAMS = 64
 HEARTBEAT_SECONDS = 20
 
 
+def _activation(*, truncated):
+    return {
+        "cursor": None,
+        "truncated": truncated,
+        "heartbeatMs": int(HEARTBEAT_SECONDS * 1000),
+    }
+
+
 def stream_settings(env):
     """Keep webhook-only deployments unchanged. Auth and storage come from MCP Events."""
     flags = (env.get("MCP_EVENT_STREAMS", "0"), env.get("MCP_AGENT_SUBSCRIPTIONS", "0"))
@@ -130,7 +138,7 @@ class EventStreams:
         return {
             **event,
             "description": description,
-            "delivery": ["webhook", "stream"],
+            "delivery": ["webhook", "push"],
             "inputSchema": schema,
         }
 
@@ -305,12 +313,19 @@ class EventStreams:
                 continue
             self.manager._owner(listener.owner)
             rules = [w for w in rules if self._current(w)]
+            gap = False
+            evicted = snapshot.get("evicted_through", 0)
             for rule in rules:
                 if snapshot["epoch"] != rule.epoch:
-                    rule.truncated = True
+                    gap = rule.truncated = True
                     rule.epoch, rule.position = snapshot["epoch"], _tip(snapshot)
-                if snapshot.get("evicted_through", 0) > rule.position:
-                    rule.truncated = True
+                elif evicted > rule.position:
+                    gap = rule.truncated = True
+                    rule.position = evicted
+            if gap:
+                await send("active", _activation(truncated=True))
+                self.manager._owner(listener.owner)
+                rules = [w for w in rules if self._current(w)]
             for line in snapshot["lines"]:
                 if self.closed:
                     return False
@@ -325,7 +340,7 @@ class EventStreams:
                     _, event = message_event(
                         channel, snapshot, line, self.manager.clock
                     )
-                    await send("event", event)
+                    await send("event", {**event, "cursor": None})
                     self.manager._owner(listener.owner)
                     for rule in pending:
                         rule.position = line["sequence"]
@@ -360,7 +375,7 @@ class EventStreams:
                 snapshot = await self.manager._history(arguments["channel_id"])
                 direct.append(Watch(arguments, snapshot["epoch"], _tip(snapshot)))
             self.manager._owner(owner)
-            await send("active", {"status": "active"})
+            await send("active", _activation(truncated=False))
             loop = asyncio.get_running_loop()
             heartbeat = loop.time() + HEARTBEAT_SECONDS
             while not self.closed:
@@ -380,9 +395,14 @@ class EventStreams:
                     timer.cancel()
                 if loop.time() >= heartbeat and not self.closed:
                     self.manager._owner(owner)
-                    await send("heartbeat", {})
+                    await send("heartbeat", {"cursor": None})
                     heartbeat = loop.time() + HEARTBEAT_SECONDS
-            await send("terminated", {})
+            error = (
+                {"code": -32603, "message": "Event service stopped"}
+                if self.closed
+                else {"code": -32024, "message": "Channel access revoked"}
+            )
+            await send("terminated", {"error": error})
         finally:
             self.listeners.discard(listener)
 

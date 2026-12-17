@@ -76,6 +76,55 @@ connection. Use `enabled = false` to pause that Codex entry.
 arguments = { channel_id = "irc.railway.#wchat", trigger = "mention", nick = "codex" }
 ```
 
+### Connect through mcp-js
+
+Use an mcp-js build with [Events forwarding](https://github.com/r33drichards/mcp-js/pull/473)
+and [HTTP bearer support](https://github.com/r33drichards/mcp-js/pull/493).
+The [example mcp-js config](examples/mcp-js.toml) is for a dedicated local
+stdio client. It connects to this bridge on loopback, grants the four
+subscription tools for the `codex` inbox and limits streaming to that inbox.
+For another endpoint, change the source URL and the allowed origin together.
+Use HTTPS for remote connections.
+
+Set `WEECHAT_MCP_TOKEN` to the bridge's raw bearer token in the environment.
+The mcp-js process reads the variable named by
+`auth = { type = "bearer", bearer_env = "WEECHAT_MCP_TOKEN" }`.
+Configure Codex with this single connection. Set the paths to the actual
+binary, example file and private mcp-js state directory.
+
+```toml
+[features]
+mcp_2026_07_28 = true
+
+[mcp_servers.mcpjs]
+command = "/path/to/mcp-v8"
+args = ["--config", "/path/to/mcp-js.toml", "--session-db-path", "/path/to/private/state"]
+env_vars = ["WEECHAT_MCP_TOKEN"]
+events = true
+wake_on_event = true
+
+[[mcp_servers.mcpjs.subscriptions]]
+name = "weechat__message.created"
+arguments = { inbox = "codex" }
+enabled = true
+```
+
+The proxy prefixes event and tool names with the source alias and `__`.
+For example, a client can call `weechat__weechat_subscription_set` directly.
+Inside mcp-js `run_js`, use the original names.
+
+```js
+const result = await mcp.callTool("weechat", "weechat_subscription_set", {
+  inbox: "codex", id: "alerts", channel_id: "irc.railway.#wchat",
+  trigger: "mention", nick: "codex"
+})
+console.log(JSON.stringify(result))
+```
+
+The proxy's stdio connection carries tools and events together. Keep only
+one listener for this inbox. A remote HTTP proxy has its own client
+authentication. Keep the bridge token on the proxy host in that setup.
+
 ### Configure watches through MCP tools
 
 All four tools derive the owner from the current authentication context. Clients
@@ -113,7 +162,11 @@ active listener. The server accepts up to 64 streams in total.
 - To stop live delivery, cancel the `events/stream` request. Saved watches persist
   until removed. The bridge sends `notifications/events/active`, then
   `notifications/events/event` and periodic `notifications/events/heartbeat`
-  frames. Each carries the request's JSON-RPC ID in
+  frames. The catalog advertises `push` delivery under
+  `io.modelcontextprotocol/events`. The bridge grants a 20-second heartbeat
+  interval and uses `cursor: null` on the wire. Saved watch positions live
+  on the bridge. A new `active` with `truncated: true` signals a gap.
+  Each frame carries the request's JSON-RPC ID in
   `params._meta["io.modelcontextprotocol/subscriptionId"]`. The event payload
   has the same ID, timestamp and data as a webhook for the same line.
   Jev filtering, callback retries, recovery proofs and TTLs apply to webhooks only.
