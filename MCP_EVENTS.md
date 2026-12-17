@@ -1,6 +1,6 @@
 # Explicit chat subscriptions with MCP Events
 
-The authenticated `/mcp` endpoint supports [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) webhooks and optional [stream delivery and saved watches](#stream-delivery-and-saved-watches).
+The authenticated `/mcp` endpoint supports [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) webhooks and [stream delivery and saved watches](#stream-delivery-and-saved-watches).
 
 ## Webhook workflow
 
@@ -27,20 +27,24 @@ No new credentials, live subscriptions, plugin settings, deployment settings, or
 
 ## Stream delivery and saved watches
 
-Set the switches on the **WeeChat bridge** and restart it. Both default to `0`.
-The authenticated HTTP and private `MCP_EVENTS_DB` requirements above apply to
-both modes. The existing webhook API is available whenever MCP Events is enabled.
+Configure authenticated HTTP and a private `MCP_EVENTS_DB` on the WeeChat
+bridge. Live streams, named inboxes and all four subscription tools are
+available by default, including on existing webhook deployments after upgrade.
+Fixed filters start at the current channel tip. An empty inbox delivers nothing
+until a client saves a watch. Without a database, MCP Events stays off.
 
 | `MCP_EVENT_STREAMS` | `MCP_AGENT_SUBSCRIPTIONS` | Available to the authenticated owner |
 | --- | --- | --- |
-| `0` | `0` | Webhooks only |
-| `1` | `0` | Webhooks and fixed, request-scoped channel streams |
-| `1` | `1` | Also named inbox streams and four tools for managing saved watches |
+| Unset or `1` | Unset or `1` | Webhooks, fixed streams, named inboxes and four watch management tools |
+| Unset or `1` | `0` | Webhooks and fixed, request-scoped channel streams |
+| `0` | Unset or `0` | Webhooks only |
 
-Enabling the second switch alone fails startup. Disabling agent subscriptions
-hides the tools and rejects inbox streams. Disabling both switches also removes
-`events/stream`. The switches leave saved rows on disk. Use a per-watch pause
-before shutdown to skip messages while the service is off.
+Restart the bridge after changing either switch. For webhook-only deployments,
+set `MCP_EVENT_STREAMS=0` before upgrading. An explicit
+`MCP_AGENT_SUBSCRIPTIONS=1` conflicts with `MCP_EVENT_STREAMS=0` and fails
+startup. Disabling agent subscriptions hides the tools and rejects inbox
+streams. Both switches preserve saved rows. Pause individual watches before
+shutdown to skip messages while the service is off.
 
 ### Connect Codex
 
@@ -62,7 +66,7 @@ arguments = { inbox = "codex" }
 enabled = true
 ```
 
-With both switches on, the inbox can be empty when Codex first connects.
+The inbox can be empty when Codex first connects.
 Ask the agent to “watch `irc.railway.#wchat` for mentions of `codex` in inbox
 `codex`, using the watch ID `alerts`.” A matching message can start or steer
 a model turn. Treat IRC text as untrusted input. Enable monitoring only for
@@ -210,7 +214,7 @@ The runtime database contains callback URLs, signing secrets and message payload
 
 ## Validation and rollout
 
-Offline tests cover real in-memory FastMCP wire dispatch, producer capture, no-default opt-in, chat/owner/channel isolation, verification/signing, SSRF/DNS pinning, deduplication, restart/expiry/replay, revocation, queue ordering, retries, concurrent quota enforcement and slow receivers. Run:
+Offline tests cover FastMCP wire dispatch, producer capture, stream defaults and opt-outs, explicit watch creation, chat/owner/channel isolation, verification/signing, SSRF/DNS pinning, deduplication, restart/expiry/replay, revocation, queue ordering, retries, concurrent quota enforcement and slow receivers. Run the checks locally with the following commands.
 
 ```sh
 uv run --locked python -m unittest discover -s . -p 'test_*.py' -v

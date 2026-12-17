@@ -571,8 +571,6 @@ def main():
             if args.host
             else "/tmp/stream-test/events.sqlite",
             MCP_EVENTS_OWNER="docker-test",
-            MCP_EVENT_STREAMS="1",
-            MCP_AGENT_SUBSCRIPTIONS="1",
         )
         processes = Processes(work)
         try:
@@ -590,6 +588,9 @@ def main():
             )
             anyio.run(wait_port, irc_port, processes)
             env = dict(os.environ, **settings)
+            # Exercise default discovery, streaming and agent tools in both auth modes.
+            env.pop("MCP_EVENT_STREAMS", None)
+            env.pop("MCP_AGENT_SUBSCRIPTIONS", None)
             env.pop("WEECHAT_MCP_LOOPBACK_PORT", None)
             if args.railway_private:
                 env.pop("MCP_AUTH_TOKEN", None)

@@ -224,13 +224,16 @@ def create_server(
     event_manager=None,
     event_principal=None,
     *,
-    stream_events=False,
-    agent_subscriptions=False,
+    stream_events=None,
+    agent_subscriptions=None,
 ):
-    if stream_events and event_manager is None:
-        raise ValueError("Event streams require MCP Events")
-    if agent_subscriptions and not stream_events:
-        raise ValueError("Agent subscriptions require event streams")
+    from event_streams import resolve_stream_settings
+
+    stream_events, agent_subscriptions = resolve_stream_settings(
+        event_manager is not None,
+        stream_events=stream_events,
+        agent_subscriptions=agent_subscriptions,
+    )
     server = FastMCP(
         "weechat-mcp",
         version="0.1.0",

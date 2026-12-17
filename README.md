@@ -455,11 +455,12 @@ commands, every callback's semantics, other WeeChat versions, or public access.
 incoming IRC messages or nick mentions. It requires authenticated HTTP and a
 private persistent `MCP_EVENTS_DB` path. Joining a channel creates no watch.
 
-Set `MCP_EVENT_STREAMS=1` to enable fixed channel streams. Also set
-`MCP_AGENT_SUBSCRIPTIONS=1` to let authenticated agents list, save, pause,
-resume and remove durable watches in a named inbox. Both switches default to
-off. See [stream delivery and saved watches](MCP_EVENTS.md#stream-delivery-and-saved-watches)
-for a Codex configuration, tool arguments and reconnect behavior.
+With MCP Events configured, live streams and the four tools for managing
+durable inbox watches are available by default. Fixed channel streams start
+at the current channel tip. Set `MCP_AGENT_SUBSCRIPTIONS=0` for fixed streams
+and webhooks only, or `MCP_EVENT_STREAMS=0` for webhooks only.
+See [stream delivery and saved watches](MCP_EVENTS.md#stream-delivery-and-saved-watches)
+for Codex and mcp-js configuration, tool arguments and reconnect behavior.
 
 MCP Events can optionally apply a per-chat **Typesafe Jev send/drop filter** to
 all incoming messages using bounded channel history and a user-set preference.

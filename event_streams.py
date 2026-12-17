@@ -42,17 +42,35 @@ def _activation(*, truncated):
     }
 
 
-def stream_settings(env):
-    """Keep webhook-only deployments unchanged. Auth and storage come from MCP Events."""
-    flags = (env.get("MCP_EVENT_STREAMS", "0"), env.get("MCP_AGENT_SUBSCRIPTIONS", "0"))
-    if any(value not in ("0", "1") for value in flags):
-        raise ValueError("MCP_EVENT_STREAMS and MCP_AGENT_SUBSCRIPTIONS must be 0 or 1")
-    streams, managed = (value == "1" for value in flags)
+def resolve_stream_settings(
+    events_enabled: bool,
+    *,
+    stream_events: bool | None = None,
+    agent_subscriptions: bool | None = None,
+) -> tuple[bool, bool]:
+    """Omitted settings inherit from MCP Events, then from the stream switch."""
+    streams = events_enabled if stream_events is None else stream_events
+    managed = streams if agent_subscriptions is None else agent_subscriptions
+    if (streams or managed) and not events_enabled:
+        raise ValueError("Event streams require MCP_EVENTS_DB")
     if managed and not streams:
         raise ValueError("MCP_AGENT_SUBSCRIPTIONS requires MCP_EVENT_STREAMS=1")
-    if streams and not env.get("MCP_EVENTS_DB"):
-        raise ValueError("MCP_EVENT_STREAMS requires MCP_EVENTS_DB")
     return streams, managed
+
+
+def stream_settings(env):
+    def switch(name):
+        if name not in env:
+            return None
+        if env[name] not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1")
+        return env[name] == "1"
+
+    return resolve_stream_settings(
+        bool(env.get("MCP_EVENTS_DB")),
+        stream_events=switch("MCP_EVENT_STREAMS"),
+        agent_subscriptions=switch("MCP_AGENT_SUBSCRIPTIONS"),
+    )
 
 
 def _label(value):
@@ -100,7 +118,7 @@ class Listener:
 class EventStreams:
     """Each stream reads from native history. Only named inboxes persist cursors."""
 
-    def __init__(self, manager, managed=False):
+    def __init__(self, manager, managed=True):
         self.manager = manager
         self.db = manager.db
         self.managed = managed

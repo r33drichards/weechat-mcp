@@ -23,20 +23,44 @@ INBOX = {"inbox": "codex"}
 
 
 class StreamSettingsTests(unittest.TestCase):
-    def test_explicit_opt_ins(self):
+    def test_defaults_follow_event_storage_and_the_parent_switch(self):
         db = {"MCP_EVENTS_DB": "/data/events.sqlite"}
-        streams = {**db, "MCP_EVENT_STREAMS": "1"}
         self.assertEqual(stream_settings({}), (False, False))
-        self.assertEqual(stream_settings(db), (False, False))
-        self.assertEqual(stream_settings(streams), (True, False))
+        self.assertEqual(stream_settings({"MCP_EVENTS_DB": ""}), (False, False))
+        self.assertEqual(stream_settings(db), (True, True))
+        for streams in (None, "0", "1"):
+            for managed in (None, "0", "1"):
+                settings = db.copy()
+                if streams is not None:
+                    settings["MCP_EVENT_STREAMS"] = streams
+                if managed is not None:
+                    settings["MCP_AGENT_SUBSCRIPTIONS"] = managed
+                with self.subTest(streams=streams, managed=managed):
+                    if streams == "0" and managed == "1":
+                        with self.assertRaises(ValueError):
+                            stream_settings(settings)
+                    else:
+                        self.assertEqual(
+                            stream_settings(settings),
+                            (streams != "0", streams != "0" and managed != "0"),
+                        )
+
+    def test_explicit_disable_without_storage_is_valid(self):
+        self.assertEqual(stream_settings({"MCP_EVENT_STREAMS": "0"}), (False, False))
         self.assertEqual(
-            stream_settings({**streams, "MCP_AGENT_SUBSCRIPTIONS": "1"}), (True, True)
+            stream_settings({"MCP_AGENT_SUBSCRIPTIONS": "0"}), (False, False)
         )
+
+    def test_explicit_enable_requires_storage_and_flags_are_strict(self):
+        db = {"MCP_EVENTS_DB": "/data/events.sqlite"}
         for env in (
             {"MCP_EVENT_STREAMS": "1"},
-            {**db, "MCP_AGENT_SUBSCRIPTIONS": "1"},
+            {"MCP_AGENT_SUBSCRIPTIONS": "1"},
+            {"MCP_EVENTS_DB": "", "MCP_EVENT_STREAMS": "1"},
             {**db, "MCP_EVENT_STREAMS": "true"},
-            {**streams, "MCP_AGENT_SUBSCRIPTIONS": "yes"},
+            {**db, "MCP_AGENT_SUBSCRIPTIONS": "yes"},
+            {"MCP_AGENT_SUBSCRIPTIONS": ""},
+            {"MCP_EVENT_STREAMS": ""},
         ):
             with self.subTest(env=env), self.assertRaises(ValueError):
                 stream_settings(env)
@@ -356,7 +380,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(self.manager.close)
 
-    def server(self, streams, managed):
+    def server(self, streams=None, managed=None):
         return create_server(
             self.backend,
             event_manager=self.manager,
@@ -392,7 +416,52 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             ).fetchone()
         )
 
-    async def test_catalog_and_tools_are_opt_in(self):
+    async def test_without_event_manager_no_streams_or_watch_tools_are_exposed(self):
+        async with Client(create_server(self.backend)) as client:
+            info = await client.session.send_discover("2026-07-28")
+            self.assertNotIn(
+                "io.modelcontextprotocol/events",
+                info["capabilities"].get("extensions", {}),
+            )
+            names = [tool.name for tool in await client.list_tools()]
+            self.assertFalse(
+                any(name.startswith("weechat_subscription_") for name in names)
+            )
+        with self.assertRaises(ValueError):
+            create_server(self.backend, stream_events=True)
+
+    async def test_event_server_defaults_to_streams_and_an_empty_inbox(self):
+        server = create_server(
+            self.backend, event_manager=self.manager, event_principal=lambda: "owner"
+        )
+        async with Client(server) as client:
+            event = (await request(client, "events/list", {}))["events"][0]
+            self.assertEqual(event["delivery"], ["webhook", "push"])
+            self.assertIn("inbox", str(event["inputSchema"]))
+            watches = await client.call_tool("weechat_subscription_list", INBOX)
+            self.assertEqual(watches.data, [])
+            self.assertFalse(
+                self.manager.db.execute("SELECT 1 FROM stream_watches").fetchone()
+            )
+
+    async def test_agent_tools_follow_the_stream_switch_when_omitted(self):
+        async with Client(self.server(streams=False)) as client:
+            event = (await request(client, "events/list", {}))["events"][0]
+            self.assertEqual(event["delivery"], ["webhook"])
+            self.assertFalse(
+                any(
+                    t.name.startswith("weechat_subscription_")
+                    for t in await client.list_tools()
+                )
+            )
+        async with Client(self.server(managed=False)) as client:
+            event = (await request(client, "events/list", {}))["events"][0]
+            self.assertEqual(event["delivery"], ["webhook", "push"])
+            self.assertNotIn("inbox", str(event["inputSchema"]))
+        with self.assertRaises(ValueError):
+            self.server(streams=False, managed=True)
+
+    async def test_catalog_and_tools_follow_explicit_settings(self):
         for streams, managed in [(False, False), (True, False), (True, True)]:
             async with Client(self.server(streams, managed)) as client:
                 info = await client.session.send_discover("2026-07-28")
