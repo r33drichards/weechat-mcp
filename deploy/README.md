@@ -1,5 +1,10 @@
 # Two generated Railway domains, three services
 
+> **Legacy/diverged (2026-12-17):** the Pomerium + Dex deployment below is
+> no longer the recommended pattern. Prefer `MCP_AUTH_MODE=oidc` against the
+> existing Keycloak `codex` realm (see the root README). These templates are
+> kept for reference and scheduled for removal in a follow-up.
+
 This layout uses only generated `*.up.railway.app` domains. It is local deployment
 preparation, not a claim that resources, credentials or a working login exist.
 

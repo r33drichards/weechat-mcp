@@ -155,11 +155,40 @@ backend private, and never publish the local plaintext HTTP endpoint directly.
 provision anything. Use one replica per IRC identity: state and subscriptions are
 process-local, and replicas with the same nickname will collide.
 
-For the Pomerium → Dex → GitHub login pattern, see [deployment templates](deploy/README.md).
-The proxy injects the backend secret by default; external MCP clients do not
-receive it. The deployment guide also documents explicit `railway-private` mode,
-which omits this extra bearer only on a guarded private Railway bridge with no
-public ingress. Pomerium's owner-only GitHub/Dex authentication remains required.
+#### Keycloak OAuth (`MCP_AUTH_MODE=oidc`)
+
+The preferred public deployment is OAuth against the existing Keycloak
+instance, reusing the `codex` realm — no Pomerium/Dex in front. The bridge
+is an MCP OAuth resource server: it validates RS256 bearer JWTs against the
+issuer's JWKS (discovery at startup, fail closed), publishes Protected
+Resource Metadata (RFC 9728) at `/.well-known/oauth-protected-resource`,
+and answers 401 with a `WWW-Authenticate: Bearer resource_metadata="..."`
+challenge. Any valid token from the realm is accepted; set `OIDC_AUDIENCE`
+to additionally bind tokens to this resource.
+
+```sh
+MCP_TRANSPORT=http MCP_HOST=0.0.0.0 \
+MCP_AUTH_MODE=oidc \
+OIDC_ISSUER=https://keycloak-production-295b.up.railway.app/realms/codex \
+MCP_RESOURCE_URL=https://<bridge-public-host> \
+MCP_ALLOWED_HOSTS=<bridge-public-host>
+```
+
+`MCP_RESOURCE_URL` is the public base URL advertised as the protected
+resource; it defaults to `http://<MCP_HOST>:<PORT>` for local use. Service
+clients (mcp-js, codex-wasix) use client-credentials clients in the realm
+(`mcp-js-service`, `weechat-mcp-service`, `codex-wasix-service`); interactive
+clients use the public `codex-wasix` client. Target topology: weechat bridge
+on Railway, mcp-js WASIX on Wasmer Edge forwarding tools with a
+client-credentials token, codex-wasix as the agent. MCP Events in OIDC mode
+still requires a stable `MCP_EVENTS_OWNER`; every accepted realm token maps
+to that single owner, matching the single IRC identity.
+
+The older Pomerium → Dex → GitHub login pattern in
+[deployment templates](deploy/README.md) is legacy/diverged: it remains in
+the tree for reference but is no longer the recommended deployment. The
+`railway-private` mode it documents (no bearer secret on a guarded private
+Railway bridge with no public ingress) still works as before.
 
 ### Container verification
 

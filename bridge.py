@@ -8,12 +8,14 @@ import json
 import os
 import re
 import sys
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import urlopen
 
 import mcp_types as types
 from fastmcp import FastMCP
 from fastmcp.resources import Resource
-from fastmcp.server.auth import AccessToken, TokenVerifier
+from fastmcp.server.auth import AccessToken, RemoteAuthProvider, TokenVerifier
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.providers import Provider
 from fastmcp.tools import Tool, ToolResult
 from jsonschema import validate
@@ -165,9 +167,59 @@ class SharedSecretVerifier(TokenVerifier):
         return None
 
 
+def oidc_discovery(issuer):
+    """Fetch and validate OIDC discovery; fail closed on any mismatch."""
+    url = issuer.rstrip("/") + "/.well-known/openid-configuration"
+    try:
+        with urlopen(url, timeout=10) as response:
+            document = json.loads(response.read(1024 * 1024))
+    except Exception as error:
+        raise ValueError(f"OIDC discovery failed for {issuer}") from error
+    if document.get("issuer", "").rstrip("/") != issuer.rstrip("/"):
+        raise ValueError("OIDC discovery issuer does not match OIDC_ISSUER")
+    jwks_uri = document.get("jwks_uri", "")
+    if urlsplit(jwks_uri).scheme not in ("https", "http"):
+        raise ValueError("OIDC discovery document has no usable jwks_uri")
+    return document
+
+
+def oidc_auth(env, host, port):
+    """Keycloak (or any OIDC issuer) resource-server auth for HTTP.
+
+    Any valid RS256 token from the realm is accepted; set OIDC_AUDIENCE
+    to additionally bind tokens to this resource. Protected Resource
+    Metadata (RFC 9728) and the WWW-Authenticate challenge are served by
+    FastMCP's RemoteAuthProvider.
+    """
+    issuer = env.get("OIDC_ISSUER", "").strip().rstrip("/")
+    if urlsplit(issuer).scheme not in ("https", "http") or not urlsplit(issuer).netloc:
+        raise ValueError("oidc mode requires OIDC_ISSUER as an http(s) URL")
+    document = oidc_discovery(issuer)
+    resource = env.get("MCP_RESOURCE_URL", "").strip().rstrip("/")
+    if resource and urlsplit(resource).scheme not in ("https", "http"):
+        raise ValueError("MCP_RESOURCE_URL must be an http(s) URL")
+    base_url = resource or f"http://{host}:{port}"
+    verifier = JWTVerifier(
+        jwks_uri=document["jwks_uri"],
+        issuer=issuer,
+        audience=env.get("OIDC_AUDIENCE", "").strip() or None,
+        algorithm="RS256",
+        base_url=base_url,
+    )
+    return RemoteAuthProvider(
+        token_verifier=verifier,
+        authorization_servers=[issuer],
+        base_url=base_url,
+        resource_name="weechat-mcp",
+    )
+
+
 def http_settings(env):
     mode = env.get("MCP_AUTH_MODE", "bearer")
     host = env.get("MCP_HOST", "127.0.0.1")
+    port = int(env.get("PORT", "8000"))
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be between 1 and 65535")
     allowed_hosts = [
         x.strip() for x in env.get("MCP_ALLOWED_HOSTS", "").split(",") if x.strip()
     ]
@@ -203,11 +255,10 @@ def http_settings(env):
                 "HTTP requires MCP_AUTH_TOKEN of at least 32 non-space ASCII characters"
             )
         auth = SharedSecretVerifier(secret)
+    elif mode == "oidc":
+        auth = oidc_auth(env, host, port)
     else:
-        raise ValueError("MCP_AUTH_MODE must be bearer or railway-private")
-    port = int(env.get("PORT", "8000"))
-    if not 1 <= port <= 65535:
-        raise ValueError("PORT must be between 1 and 65535")
+        raise ValueError("MCP_AUTH_MODE must be bearer, oidc or railway-private")
     return auth, {
         "host": host,
         "port": port,
@@ -311,6 +362,21 @@ def event_settings(env, auth, transport):
             if token is None or not hmac.compare_digest(
                 hashlib.sha256(token.token.encode()).digest(), auth.digest
             ):
+                raise ValueError("Authentication required")
+            return owner
+    elif isinstance(auth, RemoteAuthProvider):
+        from fastmcp.server.dependencies import get_access_token
+
+        owner = env.get("MCP_EVENTS_OWNER", "")
+        if not re.fullmatch(r"[A-Za-z0-9._:@-]{1,128}", owner):
+            raise ValueError(
+                "OIDC Events requires a stable single-owner MCP_EVENTS_OWNER"
+            )
+        owner = "oidc:" + owner
+
+        def principal():
+            token = get_access_token()
+            if token is None:
                 raise ValueError("Authentication required")
             return owner
     else:
