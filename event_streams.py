@@ -1,0 +1,442 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Request-scoped MCP Events streams and optional owner-scoped saved IRC watches."""
+
+import asyncio
+import json
+import re
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Literal
+from uuid import uuid4
+
+from jsonschema import ValidationError, validate
+
+from mcp_events import (
+    EVENT_NAME,
+    INPUT_SCHEMA,
+    EventError,
+    canonical,
+    matches,
+    message_event,
+)
+
+LABEL = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+INBOX_SCHEMA = {
+    "type": "object",
+    "properties": {"inbox": {"type": "string", "pattern": LABEL}},
+    "required": ["inbox"],
+    "additionalProperties": False,
+}
+MAX_WATCHES = 100
+MAX_STREAMS = 64
+HEARTBEAT_SECONDS = 20
+
+
+def stream_settings(env):
+    """Keep webhook-only deployments unchanged. Auth and storage come from MCP Events."""
+    flags = (env.get("MCP_EVENT_STREAMS", "0"), env.get("MCP_AGENT_SUBSCRIPTIONS", "0"))
+    if any(value not in ("0", "1") for value in flags):
+        raise ValueError("MCP_EVENT_STREAMS and MCP_AGENT_SUBSCRIPTIONS must be 0 or 1")
+    streams, managed = (value == "1" for value in flags)
+    if managed and not streams:
+        raise ValueError("MCP_AGENT_SUBSCRIPTIONS requires MCP_EVENT_STREAMS=1")
+    if streams and not env.get("MCP_EVENTS_DB"):
+        raise ValueError("MCP_EVENT_STREAMS requires MCP_EVENTS_DB")
+    return streams, managed
+
+
+def _label(value):
+    if not isinstance(value, str) or not re.fullmatch(LABEL, value):
+        raise EventError(-32602, "Invalid inbox or subscription ID")
+    return value
+
+
+def _validate(arguments):
+    try:
+        validate(arguments, INPUT_SCHEMA)
+    except ValidationError:
+        raise EventError(-32602, "Invalid channel or trigger arguments") from None
+    if "jev" in arguments:
+        raise EventError(-32602, "Jev filtering requires webhook delivery")
+
+
+def _tip(snapshot):
+    last = snapshot.get("last_assigned_id")
+    return max(
+        snapshot.get("evicted_through", 0),
+        last + 1 if isinstance(last, int) else 0,
+        max((line["sequence"] for line in snapshot["lines"]), default=0),
+    )
+
+
+@dataclass
+class Watch:
+    arguments: dict
+    epoch: str
+    position: int
+    revision: str | None = None
+    truncated: bool = False
+
+
+@dataclass(eq=False)
+class Listener:
+    owner: str
+    inbox: str | None
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    channels: set[str] = field(default_factory=set)
+
+
+class EventStreams:
+    """Each stream reads from native history. Only named inboxes persist cursors."""
+
+    def __init__(self, manager, managed=False):
+        self.manager = manager
+        self.db = manager.db
+        self.managed = managed
+        self.listeners: set[Listener] = set()
+        self.closed = False
+        if managed:
+            with self.db:
+                self.db.execute("""
+                    CREATE TABLE IF NOT EXISTS stream_watches (
+                        owner TEXT NOT NULL, inbox TEXT NOT NULL, id TEXT NOT NULL,
+                        arguments TEXT NOT NULL, enabled INTEGER NOT NULL,
+                        epoch TEXT NOT NULL, position INTEGER NOT NULL,
+                        revision TEXT UNIQUE NOT NULL, truncated INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(owner, inbox, id)
+                    )
+                """)
+                for row in self.db.execute(
+                    "SELECT DISTINCT owner FROM stream_watches"
+                ).fetchall():
+                    if not manager.owner_allowed(row["owner"]):
+                        self.db.execute(
+                            "DELETE FROM stream_watches WHERE owner=?", (row["owner"],)
+                        )
+
+    def catalog(self, event):
+        schema = event["inputSchema"]
+        description = (
+            "Incoming messages or nick mentions on an explicitly requested IRC channel. "
+            "Exclude own messages and status lines. Cancel events/stream to stop listening. "
+            "Use events/unsubscribe for webhooks. Jev filters are webhook-only."
+        )
+        if self.managed:
+            schema = {"type": "object", "oneOf": [schema, INBOX_SCHEMA]}
+            description += (
+                " The inbox argument selects agent-managed watches for streaming only."
+            )
+        return {
+            **event,
+            "description": description,
+            "delivery": ["webhook", "stream"],
+            "inputSchema": schema,
+        }
+
+    def _key(self, owner, inbox):
+        self.manager._owner(owner)
+        if not self.managed:
+            raise EventError(-32001, "Agent subscriptions are disabled")
+        return owner, _label(inbox)
+
+    def _changed(self, owner, inbox):
+        for listener in self.listeners:
+            if (listener.owner, listener.inbox) == (owner, inbox):
+                listener.wake.set()
+
+    def list_watches(self, owner, inbox):
+        rows = self.db.execute(
+            "SELECT * FROM stream_watches WHERE owner=? AND inbox=? ORDER BY id",
+            self._key(owner, inbox),
+        )
+        return [
+            {
+                "id": row["id"],
+                **json.loads(row["arguments"]),
+                "enabled": bool(row["enabled"]),
+                "truncated": bool(row["truncated"]),
+            }
+            for row in rows
+        ]
+
+    async def put(self, owner, inbox, ident, arguments):
+        key = (*self._key(owner, inbox), _label(ident))
+        _validate(arguments)
+        snapshot = await self.manager._history(arguments["channel_id"])
+        self.manager._owner(owner)
+        serialized = canonical(arguments)
+        with self.db:
+            previous = self.db.execute(
+                "SELECT arguments FROM stream_watches WHERE owner=? AND inbox=? AND id=?",
+                key,
+            ).fetchone()
+            if previous and serialized == previous["arguments"]:
+                # Repeated calls must not rewind a cursor or reactivate a paused rule.
+                return
+            if (
+                not previous
+                and self.db.execute(
+                    "SELECT count(*) FROM stream_watches WHERE owner=?", (owner,)
+                ).fetchone()[0]
+                >= MAX_WATCHES
+            ):
+                raise EventError(-32602, "Saved subscription limit reached")
+            self.db.execute(
+                """
+                INSERT INTO stream_watches(owner,inbox,id,arguments,enabled,epoch,position,revision)
+                VALUES(?,?,?,?,1,?,?,?)
+                ON CONFLICT(owner,inbox,id) DO UPDATE SET arguments=excluded.arguments,
+                    epoch=excluded.epoch, position=excluded.position,
+                    revision=excluded.revision, truncated=0
+                """,
+                (*key, serialized, snapshot["epoch"], _tip(snapshot), uuid4().hex),
+            )
+        self._changed(owner, inbox)
+
+    async def toggle(self, owner, inbox, ident, enabled):
+        key = (*self._key(owner, inbox), _label(ident))
+        row = self.db.execute(
+            "SELECT * FROM stream_watches WHERE owner=? AND inbox=? AND id=?", key
+        ).fetchone()
+        if not row:
+            raise EventError(-32602, "Unknown saved subscription")
+        if bool(row["enabled"]) == enabled:
+            return
+        # Resume at the current tip. A pause explicitly excludes intervening traffic.
+        if enabled:
+            snapshot = await self.manager._history(
+                json.loads(row["arguments"])["channel_id"]
+            )
+            epoch, position = snapshot["epoch"], _tip(snapshot)
+        else:
+            epoch, position = row["epoch"], row["position"]
+        self.manager._owner(owner)
+        with self.db:
+            result = self.db.execute(
+                """
+                UPDATE stream_watches SET enabled=?,epoch=?,position=?,revision=?,truncated=0
+                WHERE revision=?
+                """,
+                (enabled, epoch, position, uuid4().hex, row["revision"]),
+            )
+            if result.rowcount != 1:
+                raise EventError(-32602, "Saved subscription changed during update")
+        self._changed(owner, inbox)
+
+    def remove(self, owner, inbox, ident):
+        key = (*self._key(owner, inbox), _label(ident))
+        with self.db:
+            self.db.execute(
+                "DELETE FROM stream_watches WHERE owner=? AND inbox=? AND id=?", key
+            )
+        self._changed(owner, inbox)
+
+    def notify(self, channel):
+        for listener in self.listeners:
+            if channel in listener.channels:
+                listener.wake.set()
+
+    def close(self):
+        self.closed = True
+        for listener in self.listeners:
+            listener.wake.set()
+
+    def _watches(self, listener):
+        data = self.db.execute(
+            "SELECT * FROM stream_watches WHERE owner=? AND inbox=? AND enabled=1",
+            self._key(listener.owner, listener.inbox),
+        )
+        return [
+            Watch(
+                json.loads(row["arguments"]),
+                row["epoch"],
+                row["position"],
+                row["revision"],
+                bool(row["truncated"]),
+            )
+            for row in data
+        ]
+
+    def _current(self, watch):
+        return (
+            watch.revision is None
+            or self.db.execute(
+                "SELECT 1 FROM stream_watches WHERE revision=?", (watch.revision,)
+            ).fetchone()
+            is not None
+        )
+
+    def _save(self, watches):
+        updates = [
+            (w.epoch, w.position, w.truncated, w.revision)
+            for w in watches
+            if w.revision is not None
+        ]
+        if not updates:
+            return
+        with self.db:
+            self.db.executemany(
+                "UPDATE stream_watches SET epoch=?,position=?,truncated=? WHERE revision=?",
+                updates,
+            )
+
+    async def _drain(self, listener, watches, send):
+        grouped = defaultdict(list)
+        for watch in watches:
+            grouped[watch.arguments["channel_id"]].append(watch)
+        listener.channels = set(grouped)
+        for channel, rules in grouped.items():
+            try:
+                snapshot = await self.manager._history(channel)
+            except (ConnectionError, asyncio.TimeoutError):
+                # A configured buffer can be absent while IRC reconnects.
+                continue
+            except EventError:
+                # The channel has left the exposed scope. Never restore an old grant
+                # merely because the same channel is exposed again in the future.
+                if listener.inbox is None:
+                    return False
+                with self.db:
+                    self.db.executemany(
+                        "DELETE FROM stream_watches WHERE revision=?",
+                        [(w.revision,) for w in rules],
+                    )
+                continue
+            self.manager._owner(listener.owner)
+            rules = [w for w in rules if self._current(w)]
+            for rule in rules:
+                if snapshot["epoch"] != rule.epoch:
+                    rule.truncated = True
+                    rule.epoch, rule.position = snapshot["epoch"], _tip(snapshot)
+                if snapshot.get("evicted_through", 0) > rule.position:
+                    rule.truncated = True
+            for line in snapshot["lines"]:
+                if self.closed:
+                    return False
+                pending = [w for w in rules if w.position < line["sequence"]]
+                if not pending:
+                    continue
+                # A single line can match several filters. Emit it once per inbox.
+                if any(
+                    matches(w.arguments, line, snapshot.get("own_nick", ""))
+                    for w in pending
+                ):
+                    _, event = message_event(
+                        channel, snapshot, line, self.manager.clock
+                    )
+                    await send("event", event)
+                    self.manager._owner(listener.owner)
+                    for rule in pending:
+                        rule.position = line["sequence"]
+                    self._save(pending)
+                    # A tool can pause, replace or delete a watch during the write.
+                    rules = [w for w in rules if self._current(w)]
+                else:
+                    for rule in pending:
+                        rule.position = line["sequence"]
+            self._save(rules)
+        return True
+
+    async def stream(self, owner, name, arguments, send):
+        self.manager._owner(owner)
+        if name != EVENT_NAME:
+            raise EventError(-32602, "Unknown event name")
+        if self.closed or len(self.listeners) >= MAX_STREAMS:
+            raise EventError(-32000, "Event stream unavailable")
+        inbox = None
+        if set(arguments) == {"inbox"}:
+            _, inbox = self._key(owner, arguments["inbox"])
+            if any((s.owner, s.inbox) == (owner, inbox) for s in self.listeners):
+                raise EventError(-32602, "This inbox already has a listener")
+        else:
+            _validate(arguments)
+        listener = Listener(owner, inbox)
+        self.listeners.add(listener)
+        try:
+            direct = []
+            if inbox is None:
+                listener.channels.add(arguments["channel_id"])
+                snapshot = await self.manager._history(arguments["channel_id"])
+                direct.append(Watch(arguments, snapshot["epoch"], _tip(snapshot)))
+            self.manager._owner(owner)
+            await send("active", {"status": "active"})
+            loop = asyncio.get_running_loop()
+            heartbeat = loop.time() + HEARTBEAT_SECONDS
+            while not self.closed:
+                listener.wake.clear()
+                self.manager._owner(owner)
+                watches = self._watches(listener) if inbox is not None else direct
+                if not await self._drain(listener, watches, send):
+                    break
+                if self.closed:
+                    break
+                # A coalesced wake bounds memory even while the transport is slow.
+                # Periodic reconciliation also recovers a lost notification.
+                timer = loop.call_at(heartbeat, listener.wake.set)
+                try:
+                    await listener.wake.wait()
+                finally:
+                    timer.cancel()
+                if loop.time() >= heartbeat and not self.closed:
+                    self.manager._owner(owner)
+                    await send("heartbeat", {})
+                    heartbeat = loop.time() + HEARTBEAT_SECONDS
+            await send("terminated", {})
+        finally:
+            self.listeners.discard(listener)
+
+
+def install_subscription_tools(server, streams, principal):
+    """No caller-provided owner, callback URL, credentials or arbitrary destination."""
+    if not streams.managed:
+        return
+
+    from fastmcp.exceptions import ToolError
+
+    @contextmanager
+    def authenticated_owner():
+        try:
+            yield principal()
+        except EventError as error:
+            raise ToolError(error.message) from None
+        except (ConnectionError, asyncio.TimeoutError):
+            raise ToolError("IRC channel temporarily unavailable") from None
+        except Exception:
+            raise ToolError("Subscription request failed") from None
+
+    @server.tool(name="weechat_subscription_list")
+    async def list_subscriptions(inbox: str) -> list[dict]:
+        """List this owner's saved IRC watches in a named inbox, including paused watches."""
+        with authenticated_owner() as owner:
+            return streams.list_watches(owner, inbox)
+
+    @server.tool(name="weechat_subscription_set")
+    async def set_subscription(
+        inbox: str,
+        id: str,
+        channel_id: str,
+        trigger: Literal["message", "mention"],
+        nick: str | None = None,
+    ) -> dict:
+        """Save or replace a requested watch on an exposed IRC channel. Supply nick only for mention. A new watch starts now. Replacing a paused watch leaves it paused."""
+        args = {"channel_id": channel_id, "trigger": trigger}
+        if nick is not None:
+            args["nick"] = nick
+        with authenticated_owner() as owner:
+            await streams.put(owner, inbox, id, args)
+        return {"id": id, "saved": True}
+
+    @server.tool(name="weechat_subscription_toggle")
+    async def toggle_subscription(inbox: str, id: str, enabled: bool) -> dict:
+        """Pause or resume a saved IRC watch. Resume skips messages received while paused."""
+        with authenticated_owner() as owner:
+            await streams.toggle(owner, inbox, id, enabled)
+        return {"id": id, "enabled": enabled}
+
+    @server.tool(name="weechat_subscription_remove")
+    async def remove_subscription(inbox: str, id: str) -> dict:
+        """Remove a saved IRC watch from this owner's named inbox."""
+        with authenticated_owner() as owner:
+            streams.remove(owner, inbox, id)
+        return {"id": id, "removed": True}

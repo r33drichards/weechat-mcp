@@ -16,6 +16,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 import weakref
 from datetime import datetime, timezone
@@ -137,6 +138,30 @@ def matches(arguments, line, own_nick):
     )
 
 
+def message_event(channel, snapshot, line, clock):
+    """Give the same native IRC line the same identity on every delivery transport."""
+    seq = line["sequence"]
+    event_key = hashlib.sha256(
+        canonical([channel, snapshot["epoch"], seq]).encode()
+    ).hexdigest()
+    try:
+        timestamp = utc(float(line["date"]))
+    except (ValueError, TypeError, OverflowError):
+        timestamp = utc(clock())
+    event = {
+        "eventId": "evt_" + event_key,
+        "name": EVENT_NAME,
+        "timestamp": timestamp,
+        "data": {
+            "channel_id": channel,
+            "message_id": snapshot["epoch"] + ":" + str(seq),
+            "nick": line["nick"],
+            "text": line["message"],
+        },
+    }
+    return event_key, event
+
+
 def filter_context(arguments, snapshot, current, message):
     """Snapshot bounded prior context, never future lines or another channel.
 
@@ -171,6 +196,22 @@ def filter_context(arguments, snapshot, current, message):
     }
 
 
+def _private_file(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("Events database needs owner-only permissions")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class EventManager:
     """Single-process dispatcher. SQLite transactions commit intake with outbox.
 
@@ -193,15 +234,13 @@ class EventManager:
             or info.st_mode & 0o077
         ):
             raise ValueError("Events database needs a private owner-only directory")
-        self.file = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.file = _private_file(path)
+        # Darwin's flock conflicts with SQLite's own byte-range locks on the
+        # database inode. Keep the dispatcher lock in the same private directory.
+        if sys.platform == "darwin":
+            os.close(self.file)
+            self.file = _private_file(path.with_name(path.name + ".lock"))
         try:
-            info = os.fstat(self.file)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-            ):
-                raise ValueError("Events database needs owner-only permissions")
             fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.db = sqlite3.connect(path)
         except BaseException:
@@ -959,24 +998,9 @@ class EventManager:
                 )
                 break
             high = seq
-            event_key = hashlib.sha256(
-                canonical([args["channel_id"], snapshot["epoch"], seq]).encode()
-            ).hexdigest()
-            try:
-                timestamp = utc(float(line["date"]))
-            except (ValueError, TypeError, OverflowError):
-                timestamp = utc(self.clock())
-            event = {
-                "eventId": "evt_" + event_key,
-                "name": EVENT_NAME,
-                "timestamp": timestamp,
-                "data": {
-                    "channel_id": args["channel_id"],
-                    "message_id": snapshot["epoch"] + ":" + str(seq),
-                    "nick": line["nick"],
-                    "text": line["message"],
-                },
-            }
+            event_key, event = message_event(
+                args["channel_id"], snapshot, line, self.clock
+            )
             added = self.db.execute(
                 "INSERT OR IGNORE INTO outbox(subscription,event_key,payload,created) VALUES(?,?,?,?)",
                 (ident, event_key, canonical(event), self.clock()),

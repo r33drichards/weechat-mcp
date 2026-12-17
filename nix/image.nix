@@ -17,7 +17,7 @@ let
     PY
     mkdir -p $out/app $out/opt $out/etc/weechat-managed
     for name in bridge.py native_buffer.py command_manifest.py weechat_mcp.py \
-      container_entrypoint.py mcp_events.py jev_filter.py event_protocol.py \
+      container_entrypoint.py mcp_events.py jev_filter.py event_protocol.py event_streams.py \
       event_webhooks.py managed_js.py managed_http.py LICENSE; do
       ln -s ${sourceRoot}/$name $out/app/$name
     done

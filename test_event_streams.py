@@ -1,0 +1,408 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline stream lifecycle, restart and MCP tool tests."""
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastmcp import Client
+from mcp.shared.exceptions import MCPError
+
+from bridge import create_server
+from event_streams import EventStreams, stream_settings
+from mcp_events import EVENT_NAME, EventError, EventManager
+from test_event_bridge import LocalBackend
+from test_event_protocol import request
+from test_mcp_events import CHANNEL, Backend, Sender
+
+MESSAGES = {"channel_id": CHANNEL, "trigger": "message"}
+MENTIONS = {"channel_id": CHANNEL, "trigger": "mention", "nick": "codex"}
+INBOX = {"inbox": "codex"}
+
+
+class StreamSettingsTests(unittest.TestCase):
+    def test_explicit_opt_ins(self):
+        db = {"MCP_EVENTS_DB": "/data/events.sqlite"}
+        streams = {**db, "MCP_EVENT_STREAMS": "1"}
+        self.assertEqual(stream_settings({}), (False, False))
+        self.assertEqual(stream_settings(db), (False, False))
+        self.assertEqual(stream_settings(streams), (True, False))
+        self.assertEqual(
+            stream_settings({**streams, "MCP_AGENT_SUBSCRIPTIONS": "1"}), (True, True)
+        )
+        for env in (
+            {"MCP_EVENT_STREAMS": "1"},
+            {**db, "MCP_AGENT_SUBSCRIPTIONS": "1"},
+            {**db, "MCP_EVENT_STREAMS": "true"},
+            {**streams, "MCP_AGENT_SUBSCRIPTIONS": "yes"},
+        ):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                stream_settings(env)
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = str(Path(self.directory.name) / "events.sqlite")
+        self.backend = Backend()
+        self.allowed = {"owner", "other"}
+        self.sender = Sender()
+        self.open()
+        self.frames = asyncio.Queue()
+        self.tasks = []
+
+    def open(self, managed=True):
+        self.manager = EventManager(
+            self.path, self.backend, self.allowed.__contains__, sender=self.sender
+        )
+        self.streams = EventStreams(self.manager, managed=managed)
+
+    async def asyncTearDown(self):
+        self.streams.close()
+        for task in self.tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.manager.close()
+        self.assertFalse(self.sender.requests)
+
+    async def send(self, phase, params):
+        self.frames.put_nowait((phase, params))
+
+    async def receive(self, expected):
+        phase, params = await asyncio.wait_for(self.frames.get(), 3)
+        self.assertEqual(phase, expected)
+        return params
+
+    async def listen(self, arguments=INBOX):
+        task = asyncio.create_task(
+            self.streams.stream("owner", EVENT_NAME, arguments, self.send)
+        )
+        self.tasks.append(task)
+        await self.receive("active")
+        return task
+
+    async def stop(self, task):
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.streams.listeners)
+
+    async def test_direct_future_only_mentions_and_disconnect(self):
+        self.backend.message(1, "codex: old")
+        task = await self.listen(MENTIONS)
+        self.backend.message(2, "codexes")
+        self.backend.message(3, "codex: self", nick="DOT")
+        self.backend.message(4, "codex: status")
+        self.backend.snapshots[CHANNEL]["lines"][-1]["is_message"] = False
+        self.backend.message(5, "hello @CODEX")
+        self.streams.notify(CHANNEL)
+        event = await self.receive("event")
+        self.assertEqual(event["name"], EVENT_NAME)
+        self.assertEqual(
+            event["data"],
+            {
+                "channel_id": CHANNEL,
+                "nick": "alice",
+                "text": "hello @CODEX",
+                "message_id": "epoch1:5",
+            },
+        )
+        self.assertTrue(event["eventId"].startswith("evt_"))
+        self.streams.close()
+        await asyncio.wait_for(task, 3)
+        await self.receive("terminated")
+        self.assertFalse(self.streams.listeners)
+
+    async def test_restart_replays_only_retained_unseen_messages_once_per_inbox(self):
+        self.backend.message(1)
+        await self.streams.put("owner", "codex", "all", MESSAGES)
+        await self.streams.put("owner", "codex", "mention", MENTIONS)
+        self.backend.message(2, "codex hello")
+        task = await self.listen()
+        self.assertEqual(
+            (await self.receive("event"))["data"]["message_id"], "epoch1:2"
+        )
+        await self.stop(task)
+        await self.manager.close()
+        self.backend.message(3, "offline")
+        self.open()
+        # Retrying set after a restart must not reset an existing cursor.
+        await self.streams.put("owner", "codex", "all", MESSAGES)
+        self.assertEqual(len(self.streams.list_watches("owner", "codex")), 2)
+        task = await self.listen()
+        self.assertEqual((await self.receive("event"))["data"]["text"], "offline")
+        with self.assertRaises(EventError):
+            await self.streams.stream("owner", EVENT_NAME, INBOX, self.send)
+        await self.stop(task)
+        self.assertTrue(self.frames.empty())
+
+    async def test_live_edits_pause_survives_restart_and_remove_is_idempotent(self):
+        task = await self.listen()
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.message(1, "first")
+        self.streams.notify(CHANNEL)
+        await self.receive("event")
+        await self.streams.toggle("owner", "codex", "news", False)
+        await self.stop(task)
+        await self.manager.close()
+        self.open()
+        await self.streams.put("owner", "codex", "news", MENTIONS)
+        self.assertFalse(self.streams.list_watches("owner", "codex")[0]["enabled"])
+        self.backend.message(2, "codex paused")
+        await self.streams.toggle("owner", "codex", "news", True)
+        self.backend.message(3, "other")
+        self.backend.message(4, "codex resumed")
+        task = await self.listen()
+        self.assertEqual((await self.receive("event"))["data"]["text"], "codex resumed")
+        for _ in range(2):
+            self.streams.remove("owner", "codex", "news")
+        self.assertFalse(self.streams.list_watches("owner", "codex"))
+        await self.stop(task)
+
+    async def test_failed_write_keeps_cursor_and_stable_event_id(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.message(1)
+
+        async def fail(phase, params):
+            if phase == "event":
+                await self.send(phase, params)
+                raise ConnectionError("disconnected")
+
+        with self.assertRaises(ConnectionError):
+            await self.streams.stream("owner", EVENT_NAME, INBOX, fail)
+        expected = await self.receive("event")
+        task = await self.listen()
+        self.assertEqual(await self.receive("event"), expected)
+        await self.stop(task)
+
+    async def test_pause_during_send_stops_following_lines(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.message(1)
+        self.backend.message(2)
+
+        async def pause(phase, params):
+            await self.send(phase, params)
+            if phase == "event":
+                await self.streams.toggle("owner", "codex", "news", False)
+
+        task = asyncio.create_task(
+            self.streams.stream("owner", EVENT_NAME, INBOX, pause)
+        )
+        self.tasks.append(task)
+        await self.receive("active")
+        await self.receive("event")
+        self.streams.close()
+        await asyncio.wait_for(task, 3)
+        await self.receive("terminated")
+
+    async def test_epoch_change_rebaselines_and_indicates_gap(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.snapshots[CHANNEL]["epoch"] = "new"
+        self.backend.message(1, "unknown history")
+        task = await self.listen()
+        self.backend.message(2, "current")
+        self.streams.notify(CHANNEL)
+        self.assertEqual((await self.receive("event"))["data"]["text"], "current")
+        self.assertTrue(self.streams.list_watches("owner", "codex")[0]["truncated"])
+        await self.stop(task)
+
+    async def test_eviction_marks_gap_and_keeps_available_tail(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.snapshots[CHANNEL]["evicted_through"] = 4
+        self.backend.message(5, "retained")
+        task = await self.listen()
+        self.assertEqual((await self.receive("event"))["data"]["text"], "retained")
+        self.assertTrue(self.streams.list_watches("owner", "codex")[0]["truncated"])
+        await self.stop(task)
+
+    async def test_heartbeat_reconciles_missed_buffer_update_after_outage(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.message(1, "after reconnect")
+        with patch("event_streams.HEARTBEAT_SECONDS", 0.05):
+            with patch.object(self.backend, "request", side_effect=ConnectionError):
+                task = await self.listen()
+                self.assertEqual(len(self.streams.list_watches("owner", "codex")), 1)
+            await self.receive("heartbeat")
+            self.assertEqual(
+                (await self.receive("event"))["data"]["text"], "after reconnect"
+            )
+            await self.stop(task)
+
+    async def test_owner_scope_and_revocation(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.assertFalse(self.streams.list_watches("other", "codex"))
+        self.assertFalse(self.streams.list_watches("owner", "another"))
+        self.streams.remove("other", "codex", "news")
+        with self.assertRaises(EventError):
+            await self.streams.toggle("other", "codex", "news", False)
+        self.assertTrue(self.streams.list_watches("owner", "codex")[0]["enabled"])
+        self.allowed.remove("owner")
+        with self.assertRaises(EventError):
+            await self.streams.stream("owner", EVENT_NAME, INBOX, self.send)
+        await self.manager.close()
+        self.open()
+        self.allowed.add("owner")
+        self.assertFalse(self.streams.list_watches("owner", "codex"))
+
+    async def test_scope_revocation_drops_saved_watch(self):
+        await self.streams.put("owner", "codex", "news", MESSAGES)
+        self.backend.snapshots.clear()
+        task = await self.listen()
+        self.assertEqual(self.streams.list_watches("owner", "codex"), [])
+        await self.stop(task)
+
+    async def test_validation_and_disabled_feature(self):
+        for arguments in (
+            {**MENTIONS, "channel_id": "irc.test.#notallowed"},
+            {**MESSAGES, "nick": "extra"},
+            {**MESSAGES, "jev": {"preference": "filter"}},
+            {**MESSAGES, "owner": "other"},
+            {"inbox": ""},
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(EventError):
+                await self.streams.stream("owner", EVENT_NAME, arguments, self.send)
+        self.assertFalse(self.streams.listeners)
+        with patch("event_streams.MAX_WATCHES", 1):
+            await self.streams.put("owner", "codex", "news", MESSAGES)
+            with self.assertRaises(EventError):
+                await self.streams.put("owner", "elsewhere", "another", MESSAGES)
+        await self.manager.close()
+        self.open(managed=False)
+        with self.assertRaises(EventError):
+            await self.streams.stream("owner", EVENT_NAME, INBOX, self.send)
+        with self.assertRaises(EventError):
+            await self.streams.put("owner", "codex", "news", MESSAGES)
+        await self.manager.close()
+        self.open()
+        self.assertEqual(len(self.streams.list_watches("owner", "codex")), 1)
+
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.backend = LocalBackend()
+        self.manager = EventManager(
+            str(Path(directory.name) / "events.sqlite"),
+            self.backend,
+            lambda owner: owner == "owner",
+            sender=Sender(),
+        )
+        self.addAsyncCleanup(self.manager.close)
+
+    def server(self, streams, managed):
+        return create_server(
+            self.backend,
+            event_manager=self.manager,
+            event_principal=lambda: "owner",
+            stream_events=streams,
+            agent_subscriptions=managed,
+        )
+
+    async def test_direct_stream_does_not_require_agent_storage(self):
+        streams = EventStreams(self.manager, managed=False)
+        received = []
+
+        async def send(phase, params):
+            received.append(phase)
+            if phase == "active":
+                self.backend.api.w.add_line("hello")
+            elif phase == "event":
+                streams.close()
+
+        await asyncio.wait_for(
+            streams.stream(
+                "owner",
+                EVENT_NAME,
+                {**MESSAGES, "channel_id": "irc.railway.#wchat"},
+                send,
+            ),
+            3,
+        )
+        self.assertEqual(received, ["active", "event", "terminated"])
+        self.assertIsNone(
+            self.manager.db.execute(
+                "SELECT name FROM sqlite_master WHERE name='stream_watches'"
+            ).fetchone()
+        )
+
+    async def test_catalog_and_tools_are_opt_in(self):
+        for streams, managed in [(False, False), (True, False), (True, True)]:
+            async with Client(self.server(streams, managed)) as client:
+                event = (await request(client, "events/list", {}))["events"][0]
+                self.assertEqual("stream" in event["delivery"], streams)
+                self.assertEqual("inbox" in str(event["inputSchema"]), managed)
+                tools = {
+                    t.name
+                    for t in await client.list_tools()
+                    if t.name.startswith("weechat_subscription_")
+                }
+                self.assertEqual(
+                    tools,
+                    {
+                        "weechat_subscription_" + name
+                        for name in ("set", "list", "toggle", "remove")
+                    }
+                    if managed
+                    else set(),
+                )
+                if not managed:
+                    with self.assertRaises(MCPError):
+                        await asyncio.wait_for(
+                            request(
+                                client,
+                                "events/stream",
+                                {"name": EVENT_NAME, "arguments": INBOX},
+                            ),
+                            3,
+                        )
+
+    async def test_tools_use_verified_owner_and_persist_between_clients(self):
+        server = self.server(True, True)
+        key = {"inbox": "codex", "id": "alerts"}
+        args = {
+            **key,
+            "channel_id": "irc.railway.#wchat",
+            "trigger": "mention",
+            "nick": "codex",
+        }
+        async with Client(server) as client:
+            await client.call_tool("weechat_subscription_set", args)
+            await client.call_tool(
+                "weechat_subscription_toggle", {**key, "enabled": False}
+            )
+            for invalid in (
+                {**args, "channel_id": "irc.railway.#hidden"},
+                {**args, "owner": "other"},
+                {**args, "trigger": "message"},
+                {**args, "id": "bad id"},
+            ):
+                result = await client.call_tool(
+                    "weechat_subscription_set", invalid, raise_on_error=False
+                )
+                self.assertTrue(result.is_error)
+        async with Client(server) as client:
+            result = await client.call_tool("weechat_subscription_list", INBOX)
+            self.assertEqual(
+                result.data,
+                [
+                    {
+                        "id": "alerts",
+                        "channel_id": "irc.railway.#wchat",
+                        "trigger": "mention",
+                        "nick": "codex",
+                        "enabled": False,
+                        "truncated": False,
+                    }
+                ],
+            )
+            await client.call_tool(
+                "weechat_subscription_toggle", {**key, "enabled": True}
+            )
+            await client.call_tool("weechat_subscription_remove", key)
+            result = await client.call_tool("weechat_subscription_list", INBOX)
+            self.assertEqual(result.data, [])

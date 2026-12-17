@@ -1,8 +1,8 @@
 # Explicit chat subscriptions with MCP Events
 
-This implements the webhook subset of [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) for MCP `2026-07-28`, using the existing authenticated `/mcp` endpoint and pinned FastMCP/SDK versions.
+The authenticated `/mcp` endpoint supports [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) webhooks and optional [stream delivery and saved watches](#stream-delivery-and-saved-watches).
 
-## User workflow
+## Webhook workflow
 
 1. Enable and rescan the server's events in the plugin after deploying this change.
 2. In the chat that should receive updates, explicitly ask to monitor an exposed IRC channel and choose **all incoming messages** or **mentions of a particular nick**. Include what the chat should do with updates.
@@ -13,7 +13,7 @@ For example: “In this chat, monitor `irc.example.#project` for mentions of `do
 
 Starting the process, starting a chat, joining a channel, listing tools/events, and reading messages **never create a subscription**. Fresh subscriptions start after their explicit request, without importing old messages. Separate callback URLs represent separate chats, including two chats watching the same channel. Existing unexpired, explicitly created subscriptions resume after a server restart; they are not inherited by a new chat.
 
-Supported hosts are Work chats on ChatGPT web, desktop Work chats with Cloud selected, and dots, subject to workspace controls. This feature does not implement event polling, event streaming, or `gap`/`terminated` notifications. The older experimental resource-update listener remains unchanged and is separate from MCP Events.
+Supported hosts are Work chats on ChatGPT web, desktop Work chats with Cloud selected, and dots, subject to workspace controls. The older experimental resource-update listener is separate from MCP Events.
 
 ## Operator configuration
 
@@ -21,11 +21,104 @@ Events are disabled unless `MCP_EVENTS_DB` is set to an absolute SQLite path on 
 
 Events require HTTP transport. Bearer mode scopes grants to the verified runtime bearer credential. Changing that credential and restarting invalidates the previous owner's grants. For the existing guarded Railway-private, **single-owner** authentication proxy, also set a stable `MCP_EVENTS_OWNER` identifier. Without it, startup fails closed. This identifier is an operator assertion about the proxy's sole owner, not a client-supplied user ID. Do not enable that mode behind a multi-user proxy; a future multi-user deployment needs a verified per-user principal and revocation integration.
 
-Configuration enables event discovery only. It does not grant monitoring or create subscriptions. Outbound public HTTPS access is needed only when a host explicitly subscribes or a previously authorized subscription delivers.
+Configuration enables event methods. It creates no watches or webhook subscriptions. Outbound public HTTPS access is needed only when a host explicitly subscribes or a previously authorized subscription delivers.
 
 No new credentials, live subscriptions, plugin settings, deployment settings, or production configuration are created by this change.
 
-## Protocol and delivery
+## Stream delivery and saved watches
+
+Set the switches on the **WeeChat bridge** and restart it. Both default to `0`.
+The authenticated HTTP and private `MCP_EVENTS_DB` requirements above apply to
+both modes. The existing webhook API is available whenever MCP Events is enabled.
+
+| `MCP_EVENT_STREAMS` | `MCP_AGENT_SUBSCRIPTIONS` | Available to the authenticated owner |
+| --- | --- | --- |
+| `0` | `0` | Webhooks only |
+| `1` | `0` | Webhooks and fixed, request-scoped channel streams |
+| `1` | `1` | Also named inbox streams and four tools for managing saved watches |
+
+Enabling the second switch alone fails startup. Disabling agent subscriptions
+hides the tools and rejects inbox streams. Disabling both switches also removes
+`events/stream`. The switches leave saved rows on disk. Use a per-watch pause
+before shutdown to skip messages while the service is off.
+
+### Connect Codex
+
+Use a build of the [Codex fork](https://github.com/r33drichards/codex) with
+automatic MCP subscriptions. Supply the token via the named environment variable.
+Use a dedicated Codex thread with this configuration. Each eligible thread with
+the same configuration will try to listen.
+
+```toml
+[mcp_servers.weechat]
+url = "http://127.0.0.1:8000/mcp"
+bearer_token_env_var = "WEECHAT_MCP_TOKEN"
+events = true
+wake_on_event = true
+
+[[mcp_servers.weechat.subscriptions]]
+name = "message.created"
+arguments = { inbox = "codex" }
+enabled = true
+```
+
+With both switches on, the inbox can be empty when Codex first connects.
+Ask the agent to “watch `irc.railway.#wchat` for mentions of `codex` in inbox
+`codex`, using the watch ID `alerts`.” A matching message can start or steer
+a model turn. Treat IRC text as untrusted input. Enable monitoring only for
+channels you intend to share with the model.
+
+For a fixed filter with agent tools disabled, replace the `arguments` line
+above with the following line. This starts at the current channel tip on every
+connection. Use `enabled = false` to pause that Codex entry.
+
+```toml
+arguments = { channel_id = "irc.railway.#wchat", trigger = "mention", nick = "codex" }
+```
+
+### Configure watches through MCP tools
+
+All four tools derive the owner from the current authentication context. Clients
+sharing the same credential or single-owner proxy can manage the same inboxes.
+An inbox name is a routing label. Use separate credentials and deployments for
+different owners. The tools accept no callback URL or signing secret.
+
+| Tool | Example arguments |
+| --- | --- |
+| `weechat_subscription_set` | `{"inbox":"codex","id":"alerts","channel_id":"irc.railway.#wchat","trigger":"mention","nick":"codex"}` |
+| `weechat_subscription_list` | `{"inbox":"codex"}` |
+| `weechat_subscription_toggle` | `{"inbox":"codex","id":"alerts","enabled":false}` |
+| `weechat_subscription_remove` | `{"inbox":"codex","id":"alerts"}` |
+
+Use `"trigger":"message"` without `nick` for all incoming chat messages.
+An inbox and watch ID each use 1–64 ASCII characters, starting with a letter
+or digit, followed by letters, digits, periods, underscores or hyphens.
+An owner can save 100 watches across all inboxes. Each owner/inbox accepts one
+active listener. The server accepts up to 64 streams in total.
+
+- Changes take effect on the open stream. Setting the same filter again keeps
+  its cursor. A changed filter starts at the current channel tip and preserves
+  the paused state. Set `enabled` to `true` in the toggle tool to resume from
+  the current tip. Removing an absent watch succeeds.
+- Only currently exposed IRC channels qualify. A temporarily missing channel
+  can recover. An observed scope revocation removes the active watch. A message
+  matching multiple watches in one inbox is emitted once per scan.
+- SQLite saves the filter, enabled state and last processed position. After
+  reconnect the bridge checks the newest native snapshot for unseen lines.
+  A change of buffer identity resets the baseline to the current tip. Eviction
+  or an identity change sets `truncated` in the list result. The stream has
+  no durable payload queue or client acknowledgments. A position advances
+  after handing the notification to the transport. A crash or lost connection
+  can duplicate or lose a message. Use `eventId` for deduplication.
+- To stop live delivery, cancel the `events/stream` request. Saved watches persist
+  until removed. The bridge sends `notifications/events/active`, then
+  `notifications/events/event` and periodic `notifications/events/heartbeat`
+  frames. Each carries the request's JSON-RPC ID in
+  `params._meta["io.modelcontextprotocol/subscriptionId"]`. The event payload
+  has the same ID, timestamp and data as a webhook for the same line.
+  Jev filtering, callback retries, recovery proofs and TTLs apply to webhooks only.
+
+## Webhook protocol and delivery
 
 The event catalog contains `message.created` with required arguments:
 
@@ -45,7 +138,7 @@ SQLite commits captured events and intake cursors atomically. Each event gets a 
 
 Transient network failures, HTTP 408/429, and 5xx responses use exponential backoff, up to eight attempts. Other failures, including 410/413, stop the grant without retrying the failed event. Refresh then returns an actionable error; explicitly unsubscribe and subscribe again to start a new future-only grant. The server never silently activates an inert refresh. Retry counts survive crashes, including uncertain final-attempt delivery.
 
-## Lifetime, replay and limits
+## Webhook lifetime, replay and limits
 
 The default lifetime is one hour; `ttlMs` requests are capped at 24 hours and are never lengthened. A request for no expiration (`ttlMs:null`) receives a finite one-hour grant. Delivery stops at expiry. Hosts should refresh before the returned `refreshBefore`.
 
