@@ -143,7 +143,7 @@ different owners. The tools accept no callback URL or signing secret.
 | `weechat_subscription_toggle` | `{"inbox":"codex","id":"alerts","enabled":false}` |
 | `weechat_subscription_remove` | `{"inbox":"codex","id":"alerts"}` |
 
-Use `"trigger":"message"` without `nick` for all incoming chat messages.
+Use `"trigger":"message"` without `nick` for all incoming chat messages. Add `"sender_nicks":["alice"]` to either trigger to only receive messages from those senders.
 An inbox and watch ID each use 1–64 ASCII characters, starting with a letter
 or digit, followed by letters, digits, periods, underscores or hyphens.
 An owner can save 100 watches across all inboxes. Each owner/inbox accepts one
@@ -185,6 +185,7 @@ The event catalog contains `message.created` with required arguments:
 - `channel_id`: exact exposed IRC buffer name returned by `weechat_buffers`
 - `trigger`: `message` or `mention`
 - `nick`: required only for `mention`
+- `sender_nicks`: optional sender allowlist (1-32 nicks, IRC case folding); omit to accept any sender
 
 Only IRC channel buffers exposed by the selected policy qualify: all current native IRC channels in default full mode, or configured allowlisted channels with `WEECHAT_MCP_FULL_CONTROL=0`. A newly joined full-mode channel is eligible only for a separately requested subscription. Joining/discovery does not create subscriptions or enable private-message monitoring. Own-nick messages, `notify_self` messages, notices and status lines are excluded. Mentions use whole-nick boundaries and RFC1459 case folding; ASCII/strict-RFC1459 server-specific case mappings are not yet negotiated.
 

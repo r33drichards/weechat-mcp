@@ -155,6 +155,7 @@ class EventStreams:
         schema = event["inputSchema"]
         description = (
             "Incoming messages or nick mentions on an explicitly requested IRC channel. "
+            "Optional sender_nicks restricts delivery to those senders. "
             "Exclude own messages and status lines. Cancel events/stream to stop listening. "
             "Use events/unsubscribe for webhooks. Jev filters are webhook-only."
         )
@@ -489,11 +490,14 @@ def install_subscription_tools(server, streams, principal):
         channel_id: str,
         trigger: Literal["message", "mention"],
         nick: str | None = None,
+        sender_nicks: list[str] | None = None,
     ) -> dict:
-        """Save or replace a requested watch on an exposed IRC channel. Supply nick only for mention. A new watch starts now. Replacing a paused watch leaves it paused."""
+        """Save or replace a requested watch on an exposed IRC channel. Supply nick only for mention. Optional sender_nicks restricts delivery to those senders. A new watch starts now. Replacing a paused watch leaves it paused."""
         args = {"channel_id": channel_id, "trigger": trigger}
         if nick is not None:
             args["nick"] = nick
+        if sender_nicks is not None:
+            args["sender_nicks"] = sender_nicks
         with authenticated_owner() as owner:
             await streams.put(owner, inbox, id, args)
         return {"id": id, "saved": True}

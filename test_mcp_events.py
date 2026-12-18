@@ -779,3 +779,37 @@ class FilterTests(unittest.TestCase):
                 args, {"nick": "alice", "message": "x[dot]y", "is_message": True}, "own"
             )
         )
+
+    def test_sender_nicks_allowlist_uses_irc_casefold(self):
+        line = {"nick": "[Alice]", "message": "codex: hi", "is_message": True}
+        for args in (
+            {"trigger": "message", "sender_nicks": ["{alice}"]},
+            {
+                "trigger": "mention",
+                "nick": "codex",
+                "sender_nicks": ["bob", "{ALICE}"],
+            },
+        ):
+            self.assertTrue(matches(args, line, "codex"))
+        for args in (
+            {"trigger": "message", "sender_nicks": ["bob"]},
+            {
+                "trigger": "mention",
+                "nick": "codex",
+                "sender_nicks": ["bob"],
+            },
+        ):
+            self.assertFalse(matches(args, line, "codex"))
+        # Omitting sender_nicks accepts any sender.
+        self.assertTrue(matches({"trigger": "message"}, line, "codex"))
+
+    def test_sender_nicks_schema_bounds(self):
+        from jsonschema import ValidationError, validate
+
+        from mcp_events import INPUT_SCHEMA
+
+        base = {"channel_id": "irc.docker.#codex", "trigger": "message"}
+        validate({**base, "sender_nicks": ["yournick"]}, INPUT_SCHEMA)
+        for bad in ([], ["a"] * 33, ["has space"], ["a", "a"], "yournick", [""]):
+            with self.assertRaises(ValidationError):
+                validate({**base, "sender_nicks": bad}, INPUT_SCHEMA)
