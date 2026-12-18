@@ -117,6 +117,20 @@ class SigningTests(unittest.TestCase):
             )
 
 
+class SenderTimeoutTests(unittest.TestCase):
+    def test_default_timeout_covers_receiver_agent_turn(self):
+        # Receivers may run a 14-20s (up to ~55s) agent turn before acking;
+        # a shorter deadline aborts mid-turn, retries, and duplicates delivery.
+        self.assertEqual(webhooks.SecureWebhookSender().timeout, 60.0)
+        self.assertEqual(webhooks.SecureWebhookSender(timeout=90).timeout, 90)
+
+    def test_timeout_validation_bounds(self):
+        for timeout in (0, -1, 91, True, float("nan"), float("inf"), "60"):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(ValueError, "invalid transport limits"):
+                    webhooks.SecureWebhookSender(timeout=timeout)  # ty: ignore[invalid-argument-type]
+
+
 class URLTests(unittest.TestCase):
     def test_https_urls_keep_original_identity(self):
         for url in (

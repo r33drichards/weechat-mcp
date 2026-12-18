@@ -246,11 +246,11 @@ def signed_headers(
 class SecureWebhookSender:
     """An async POST callback with one total deadline and no ambient proxy use."""
 
-    def __init__(self, *, timeout: float = 10.0, max_response_bytes: int = 64 * 1024):
+    def __init__(self, *, timeout: float = 60.0, max_response_bytes: int = 64 * 1024):
         if (
             not isinstance(timeout, (float, int))
             or isinstance(timeout, bool)
-            or not 0 < timeout <= 30
+            or not 0 < timeout <= 90
             or not isinstance(max_response_bytes, int)
             or isinstance(max_response_bytes, bool)
             or not 0 < max_response_bytes <= 256 * 1024
