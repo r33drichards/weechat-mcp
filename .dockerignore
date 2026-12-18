@@ -8,6 +8,7 @@
 !event_protocol.py
 !event_streams.py
 !event_webhooks.py
+!webhook_tools.py
 !command_manifest.py
 !weechat_mcp.py
 !native_buffer.py
