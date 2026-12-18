@@ -252,8 +252,19 @@ class EventManager:
     """
 
     def __init__(
-        self, path, backend, owner_allowed, sender=None, clock=time.time, judge=None
+        self,
+        path,
+        backend,
+        owner_allowed,
+        sender=None,
+        clock=time.time,
+        judge=None,
+        webhook_callback_url=None,
     ):
+        # Operator-configured self-subscription callback. Subscriptions to this
+        # exact URL auto-renew server-side; the signing secret is never stored
+        # here beyond the per-subscription rows subscribe() already keeps.
+        self.webhook_callback_url = webhook_callback_url
         path = Path(path)
         if not path.is_absolute():
             raise ValueError("MCP_EVENTS_DB must be an absolute runtime path")
@@ -961,6 +972,69 @@ class EventManager:
         self.wake.set()
         return {}
 
+    # -- Operator-callback self-subscription (agent tools) -------------------
+    # The callback URL and signing secret come from operator configuration,
+    # never from the caller, and are never returned. Only subscriptions to
+    # that exact callback are visible or removable through these methods.
+
+    async def webhook_subscribe(self, owner, arguments, url, secret):
+        result = await self.subscribe(
+            owner,
+            {
+                "name": EVENT_NAME,
+                "arguments": arguments,
+                "delivery": {"mode": "webhook", "url": url, "secret": secret},
+                "ttlMs": 86400000,
+            },
+        )
+        return {
+            "id": result["id"],
+            **arguments,
+            "refreshBefore": result["refreshBefore"],
+            "autoRenew": url == self.webhook_callback_url,
+        }
+
+    def webhook_list(self, owner, url):
+        self._owner(owner)
+        rows = self.db.execute(
+            "SELECT * FROM subscriptions WHERE owner=? AND url=? ORDER BY id",
+            (owner, url),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                **json.loads(row["arguments"]),
+                "refreshBefore": utc(row["expires"]),
+                "suspended": bool(row["suspended"]),
+                "autoRenew": url == self.webhook_callback_url,
+            }
+            for row in rows
+        ]
+
+    async def webhook_unsubscribe(self, owner, url, ident=None, arguments=None):
+        self._owner(owner)
+        if ident is None:
+            if arguments is None:
+                raise EventError(
+                    -32602, "Provide a subscription id or its exact arguments"
+                )
+            ident, _, _ = self._identity(
+                owner,
+                {
+                    "name": EVENT_NAME,
+                    "arguments": arguments,
+                    "delivery": {"mode": "webhook", "url": url},
+                },
+            )
+        async with self._lock(ident):
+            with self.db:
+                cursor = self.db.execute(
+                    "DELETE FROM subscriptions WHERE id=? AND owner=? AND url=?",
+                    (ident, owner, url),
+                )
+        self.wake.set()
+        return {"id": ident, "removed": cursor.rowcount == 1}
+
     def _ingest(self, ident, snapshot):
         row = self.db.execute(
             "SELECT * FROM subscriptions WHERE id=?", (ident,)
@@ -1112,6 +1186,15 @@ class EventManager:
     async def deliver_once(self):
         now = self.clock()
         with self.db:
+            if self.webhook_callback_url:
+                # Operator-callback subscriptions are standing agent rules, not
+                # host-session grants: renew before the 24h TTL lapses so the
+                # agent need not wake just to refresh. Suspended grants and
+                # other callbacks keep their finite lifetime.
+                self.db.execute(
+                    "UPDATE subscriptions SET expires=? WHERE url=? AND suspended=0 AND expires<?",
+                    (now + 86400, self.webhook_callback_url, now + 43200),
+                )
             self.db.execute(
                 "UPDATE subscriptions SET old_secret=NULL WHERE rotate_until<=?", (now,)
             )

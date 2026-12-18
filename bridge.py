@@ -277,6 +277,7 @@ def create_server(
     *,
     stream_events=None,
     agent_subscriptions=None,
+    webhook_callback=None,
 ):
     from event_streams import resolve_stream_settings
 
@@ -333,7 +334,13 @@ def create_server(
 
             backend.on_disconnect = disconnect
 
-        install_event_protocol(server, event_manager, event_principal, streams)
+        install_event_protocol(
+            server,
+            event_manager,
+            event_principal,
+            streams,
+            webhook_callback=webhook_callback,
+        )
 
         def notify(uri):
             channel = unquote(uri.removeprefix("weechat://buffer/"))
@@ -439,13 +446,21 @@ async def main():
     event_manager = None
     try:
         principal = None
+        webhook_callback = None
         if events is not None:
             from jev_filter import JevFilter
             from mcp_events import EventManager
 
             path, owner, principal = events
+            from webhook_tools import webhook_callback_settings
+
+            webhook_callback = webhook_callback_settings(os.environ)
             event_manager = EventManager(
-                path, backend, lambda value: value == owner, judge=JevFilter.from_env()
+                path,
+                backend,
+                lambda value: value == owner,
+                judge=JevFilter.from_env(),
+                webhook_callback_url=webhook_callback[0] if webhook_callback else None,
             )
         server = create_server(
             backend,
@@ -454,6 +469,7 @@ async def main():
             event_principal=principal,
             stream_events=stream_events,
             agent_subscriptions=agent_subscriptions,
+            webhook_callback=webhook_callback,
         )
         if event_manager is not None:
             event_manager.start()
