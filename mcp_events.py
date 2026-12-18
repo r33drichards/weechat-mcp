@@ -66,6 +66,19 @@ INPUT_SCHEMA = {
             "pattern": r"^[^\s,\x00-\x1f\x7f]+$",
             "description": "Nick to match when trigger is mention; IRC case folding applies.",
         },
+        "sender_nicks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "uniqueItems": True,
+            "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": r"^[^\s,\x00-\x1f\x7f]+$",
+            },
+            "description": "Optional sender allowlist: only messages from these nicks match; IRC case folding applies. Omit to accept any sender.",
+        },
     },
     "required": ["channel_id", "trigger"],
     "additionalProperties": False,
@@ -93,7 +106,7 @@ PAYLOAD_SCHEMA = {
 }
 DEFINITION = {
     "name": EVENT_NAME,
-    "description": "New incoming IRC messages in one explicitly chosen exposed channel. Subscribe only when the user asks this chat to monitor that channel and chooses a trigger. Never subscribe on startup, join, discovery or tool use. Own messages and status lines are excluded. Stop with events/unsubscribe.",
+    "description": "New incoming IRC messages in one explicitly chosen exposed channel. Subscribe only when the user asks this chat to monitor that channel and chooses a trigger. Optional sender_nicks restricts delivery to those senders. Never subscribe on startup, join, discovery or tool use. Own messages and status lines are excluded. Stop with events/unsubscribe.",
     "delivery": ["webhook"],
     "inputSchema": INPUT_SCHEMA,
     "payloadSchema": PAYLOAD_SCHEMA,
@@ -125,6 +138,11 @@ def matches(arguments, line, own_nick):
     if not line.get("is_message") or line.get("is_self") or not nick:
         return False
     if own_nick and irc_fold(nick) == irc_fold(own_nick):
+        return False
+    sender_nicks = arguments.get("sender_nicks")
+    if sender_nicks is not None and irc_fold(nick) not in {
+        irc_fold(sender) for sender in sender_nicks
+    }:
         return False
     if arguments["trigger"] == "message":
         return True
