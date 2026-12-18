@@ -149,7 +149,11 @@ class _EventProtocolBoundary:
 
 
 def install_event_protocol(
-    server, manager, principal_provider: Callable[[], str], streams=None
+    server,
+    manager,
+    principal_provider: Callable[[], str],
+    streams=None,
+    webhook_callback=None,
 ):
     """Register owner-scoped event methods on an existing authenticated server.
 
@@ -242,6 +246,10 @@ def install_event_protocol(
 
         lowlevel.add_request_handler("events/stream", StreamEventParams, stream)
         install_subscription_tools(server, streams, owner)
+    if webhook_callback is not None:
+        from webhook_tools import install_webhook_tools
+
+        install_webhook_tools(server, manager, owner, *webhook_callback)
 
     # Outermost: FastMCP also reparses discover responses into its own closed
     # capability model. Inserting before that boundary preserves the extra

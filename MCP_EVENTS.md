@@ -25,6 +25,22 @@ Configuration enables event methods. It creates no watches or webhook subscripti
 
 No new credentials, live subscriptions, plugin settings, deployment settings, or production configuration are created by this change.
 
+### Agent self-subscription to an operator callback
+
+Set both `MCP_WEBHOOK_CALLBACK_URL` (the agent receiver's public HTTPS
+webhook endpoint) and `MCP_WEBHOOK_SECRET` (its Standard Webhooks signing
+secret) to expose `weechat_webhook_subscription_set`,
+`weechat_webhook_subscription_list` and `weechat_webhook_subscription_remove`.
+The authenticated agent then manages its own wake rules — channel,
+`message`/`mention` trigger, optional `sender_nicks`, optional Jev
+preference — without ever seeing the callback URL or secret; neither is
+accepted from or returned to the caller. Setting only one variable, or an
+invalid value, fails startup. Subscriptions to the operator callback
+auto-renew server-side before the 24-hour TTL lapses (suspended grants do
+not renew), so they persist until explicitly removed; subscriptions to any
+other callback keep their finite host-session lifetime. Changing a rule
+creates a new subscription identity: remove the old rule or both deliver.
+
 ## Stream delivery and saved watches
 
 Configure authenticated HTTP and a private `MCP_EVENTS_DB` on the WeeChat
