@@ -22,6 +22,39 @@ class NativeBufferTests(unittest.TestCase):
     def read(self, **kwargs):
         return self.api.call("weechat_buffers", {"buffer": NAME, **kwargs})
 
+    def test_topic_instructions_require_matching_protected_irc_channel(self):
+        native = NativeBuffers(self.w)
+        metadata = {"localvar_server": "railway", "localvar_channel": "#wchat"}
+        for pointer, modes, topic, expected in [
+            ("p", "+nt", "Welcome | Codex: Be brief | links", "Be brief"),
+            ("p", "+t", "codex: Español", "Español"),
+            ("p", "+nk secret", "codex: hidden", None),
+            ("p", "+n-t", "codex: hidden", None),
+            ("other", "+nt", "codex: hidden", None),
+            ("p", "+nt", "Try codex: now", None),
+            ("p", "+nt", "codex:  ", None),
+            ("p", "+nt", "codex: " + "é" * 1025, None),
+            ("p", "+nt", "codex: a\nb", None),
+        ]:
+            row = {"buffer": pointer, "modes": modes, "topic": topic}
+            info = {"rows": [row], "i": -1}
+            with (
+                patch.object(self.w, "infolist_get", return_value=info) as get,
+                patch.object(self.w, "infolist_free") as free,
+            ):
+                self.assertEqual(native.topic_instructions("p", metadata), expected)
+                get.assert_called_once_with("irc_channel", "", "railway,#wchat")
+                free.assert_called_once_with(info)
+
+    def test_native_event_snapshot_refreshes_topic(self):
+        native = NativeBuffers(self.w)
+        with patch.object(native, "topic_instructions", side_effect=["Be brief", None]):
+            first = native.event_snapshot(NAME, "p")
+            second = native.event_snapshot(NAME, "p")
+        self.assertEqual(first["topic_instructions"], "Be brief")
+        self.assertNotIn("topic_instructions", second)
+        self.assertEqual(first["epoch"], second["epoch"])
+
     def test_preload_lines_pagination_order_and_no_content_cache(self):
         pages = []
         page = self.read()

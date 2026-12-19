@@ -96,12 +96,13 @@ INPUT_SCHEMA = {
         {"properties": {"trigger": {"const": "mention"}}, "required": ["nick"]},
     ],
 }
+MESSAGE_FIELDS = ("channel_id", "message_id", "nick", "text")
 PAYLOAD_SCHEMA = {
     "type": "object",
     "properties": {
-        key: {"type": "string"} for key in ("channel_id", "message_id", "nick", "text")
+        key: {"type": "string"} for key in (*MESSAGE_FIELDS, "topic_instructions")
     },
-    "required": ["channel_id", "message_id", "nick", "text"],
+    "required": list(MESSAGE_FIELDS),
     "additionalProperties": False,
 }
 DEFINITION = {
@@ -190,6 +191,8 @@ def message_event(channel, snapshot, line, clock):
             "text": line["message"],
         },
     }
+    if instructions := snapshot.get("topic_instructions"):
+        event["data"]["topic_instructions"] = instructions
     return event_key, event
 
 
@@ -221,7 +224,8 @@ def filter_context(arguments, snapshot, current, message):
     return {
         "channel_id": arguments["channel_id"],
         "preference": arguments["jev"]["preference"],
-        "message": message,
+        # Topic policy belongs to the receiving agent, outside Jev's decision.
+        "message": {key: message[key] for key in MESSAGE_FIELDS},
         "history": list(reversed(history)),
         "history_truncated": truncated,
     }

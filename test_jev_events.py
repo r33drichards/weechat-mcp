@@ -93,6 +93,7 @@ class JevEventTests(unittest.IsolatedAsyncioTestCase):
         self.backend.message(2, "own history", nick="dot")
         self.backend.message(3, "status")
         self.backend.snapshots[fixtures.CHANNEL]["lines"][-1]["is_message"] = False
+        self.backend.snapshots[fixtures.CHANNEL]["topic_instructions"] = "Be brief"
         self.backend.message(4, "a question without mention?")
         self.backend.message(5, "future")
         await self.manager.collect()
@@ -105,6 +106,8 @@ class JevEventTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(context["message"]["text"], "a question without mention?")
         event = json.loads(self.sender.deliveries[0][1])
+        self.assertNotIn("topic_instructions", context["message"])
+        self.assertEqual(event["data"]["topic_instructions"], "Be brief")
         self.assertNotIn("history", event)
         self.assertNotIn("jev", event)
 

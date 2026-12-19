@@ -219,6 +219,36 @@ class NativeBuffers:
             raise ValueError("Native buffer metadata exceeds the response budget")
         return result
 
+    def topic_instructions(self, pointer, metadata):
+        """Read the actual IRC topic and modes together, never a buffer title."""
+        server = metadata["localvar_server"]
+        channel = metadata["localvar_channel"]
+        if not server or not channel.startswith("#") or "," in server + channel:
+            return None
+        info = self.w.infolist_get("irc_channel", "", f"{server},{channel}")
+        if not info:
+            return None
+        try:
+            if (
+                not self.w.infolist_next(info)
+                or self.w.infolist_pointer(info, "buffer") != pointer
+            ):
+                return None
+            modes = self.w.infolist_string(info, "modes").partition(" ")[0]
+            if not modes.startswith("+") or "-" in modes or "t" not in modes:
+                return None
+            topic = self.w.infolist_string(info, "topic")
+            for section in topic.split("|"):
+                key, sep, value = section.partition(":")
+                if sep and key.strip().lower() == "codex":
+                    text = value.strip()
+                    if text and text.isprintable() and len(text.encode()) <= 2048:
+                        return text
+                    return None
+            return None
+        finally:
+            self.w.infolist_free(info)
+
     def event_snapshot(self, name, pointer, cursor=None):
         """Bounded private consumer snapshot; IDs/watermarks are per buffer."""
         snapshot = self.snapshot(name, pointer, MAX_LINES, cursor)
@@ -270,6 +300,9 @@ class NativeBuffers:
             "truncated": snapshot["has_more"],
             "next_cursor": snapshot["next_cursor"],
         }
+        instructions = self.topic_instructions(pointer, snapshot["buffer"])
+        if instructions:
+            result["topic_instructions"] = instructions
         if len(json.dumps(result).encode()) > MAX_RESPONSE_BYTES:
             raise ValueError("Native event data exceeds the response budget")
         return result
