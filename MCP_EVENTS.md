@@ -191,8 +191,28 @@ active listener. The server accepts up to 64 streams in total.
   on the bridge. A new `active` with `truncated: true` signals a gap.
   Each frame carries the request's JSON-RPC ID in
   `params._meta["io.modelcontextprotocol/subscriptionId"]`. The event payload
-  has the same ID, timestamp and data as a webhook for the same line.
+  has the same ID and timestamp as a webhook for the same line. Topic metadata
+  can differ when the two transports collect the line at different times.
   Jev filtering, callback retries, recovery proofs and TTLs apply to webhooks only.
+
+## Channel topic instructions
+
+For a protected IRC channel (`+t`), a topic such as
+`Development | codex: Keep replies brief | Links` adds
+`"topic_instructions":"Keep replies brief"` to `message.created` data on
+webhooks and streams. The bridge reads the native IRC topic when collecting
+the message. It uses the first pipe-delimited section beginning with
+`codex:` (case insensitive) and omits blank, nonprintable or oversized
+values (over 2048 UTF-8 bytes). Removing the section or disabling `+t` clears
+it for new captures. Topic edits alone never wake the agent. Retries retain
+the captured value. The Jev filter receives only the message fields.
+
+Subscribers can see these instructions. Keep secrets out of topics. Current
+`+t` mode does not authenticate the original setter. Only enable topic policy
+on channels whose topic editors and existing topic you trust. In Codex WASIX,
+opt in with `"topicInstructions":true` on the signed `weechat` webhook route
+pinned to this exact `channel_id`, or `CODEX_EVENTS_WEBHOOK_TOPIC_INSTRUCTIONS=1`
+for the single-source setup. Global `CODEX_OPERATOR_INSTRUCTIONS` still apply.
 
 ## Webhook protocol and delivery
 

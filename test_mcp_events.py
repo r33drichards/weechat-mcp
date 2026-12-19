@@ -148,6 +148,21 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
             self.sender.deliveries[0][2]["X-MCP-Subscription-Id"], first["id"]
         )
 
+    async def test_topic_is_snapshotted_at_collection_and_can_be_cleared(self):
+        await self.subscribe()
+        snapshot = self.backend.snapshots[CHANNEL]
+        for seq, text in enumerate(["First", "Second", None], 1):
+            snapshot["topic_instructions"] = text
+            self.backend.message(seq)
+            await self.manager.collect()
+        for _ in range(3):
+            await self.manager.deliver_once()
+        data = [json.loads(request[1])["data"] for request in self.sender.deliveries]
+        self.assertEqual(
+            [row.get("topic_instructions") for row in data], ["First", "Second", None]
+        )
+        self.assertNotIn("topic_instructions", data[-1])
+
     async def test_channel_trigger_and_chat_isolation(self):
         other = "irc.test.#two"
         self.backend.snapshots[other] = dict(epoch="epoch1", lines=[], own_nick="dot")
