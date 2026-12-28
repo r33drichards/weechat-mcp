@@ -25,10 +25,16 @@ from mcp_events import (
 LABEL = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 INBOX_SCHEMA = {
     "type": "object",
-    "properties": {"inbox": {"type": "string", "pattern": LABEL}},
+    "properties": {
+        "inbox": {"type": "string", "pattern": LABEL},
+        "consumer": {"type": "string", "pattern": LABEL},
+        "epoch": {"type": "integer", "minimum": 0},
+    },
     "required": ["inbox"],
     "additionalProperties": False,
 }
+INBOX_ARGUMENT_KEYS = frozenset({"inbox", "consumer", "epoch"})
+MAX_RESUME_CHANNELS = 64
 MAX_WATCHES = 100
 MAX_STREAMS = 64
 HEARTBEAT_SECONDS = 20
@@ -113,6 +119,48 @@ class Listener:
     inbox: str | None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     channels: set[str] = field(default_factory=set)
+    # Identity of the logical consumer behind this connection, when the client
+    # presents one. A reconnect from the same consumer supersedes the previous
+    # connection instead of failing behind its stale registration.
+    consumer: str | None = None
+    epoch: int | None = None
+    superseded: bool = False
+    # Client-presented resume positions, channel -> (native epoch, sequence).
+    # Consumed per channel on the first drain that reconciles against a
+    # snapshot of that channel.
+    resume: dict = field(default_factory=dict)
+
+
+def _parse_resume_cursor(cursor):
+    """Decode a client resume cursor into {channel: (epoch, sequence)}.
+
+    The cursor is opaque to clients; the bridge owns its format. Anything
+    malformed is rejected before the stream attaches so a bad cursor can
+    never silently disable replay.
+    """
+    if cursor is None:
+        return {}
+    try:
+        decoded = json.loads(cursor)
+        channels = decoded["channels"]
+        if not isinstance(channels, dict) or len(channels) > MAX_RESUME_CHANNELS:
+            raise ValueError("bad channel map")
+        resume = {}
+        for channel, entry in channels.items():
+            if not isinstance(channel, str) or not isinstance(entry, dict):
+                raise ValueError("bad channel entry")
+            epoch, seq = entry["epoch"], entry["seq"]
+            if (
+                not isinstance(epoch, str)
+                or isinstance(seq, bool)
+                or not isinstance(seq, int)
+                or seq < 0
+            ):
+                raise ValueError("bad channel position")
+            resume[channel] = (epoch, seq)
+        return resume
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise EventError(-32602, "Invalid resume cursor") from None
 
 
 class EventStreams:
@@ -179,6 +227,8 @@ class EventStreams:
 
     def _changed(self, owner, inbox):
         for listener in self.listeners:
+            if listener.superseded:
+                continue
             if (listener.owner, listener.inbox) == (owner, inbox):
                 listener.wake.set()
 
@@ -281,7 +331,7 @@ class EventStreams:
 
     def notify(self, channel):
         for listener in self.listeners:
-            if channel in listener.channels:
+            if not listener.superseded and channel in listener.channels:
                 listener.wake.set()
 
     def close(self):
@@ -330,6 +380,8 @@ class EventStreams:
             )
 
     async def _drain(self, listener, watches, send):
+        if listener.superseded:
+            return False
         grouped = defaultdict(list)
         for watch in watches:
             grouped[watch.arguments["channel_id"]].append(watch)
@@ -341,6 +393,7 @@ class EventStreams:
                 # A configured buffer can be absent while IRC reconnects.
                 continue
             except EventError:
+                listener.resume.pop(channel, None)
                 # The channel has left the exposed scope. Never restore an old grant
                 # merely because the same channel is exposed again in the future.
                 if listener.inbox is None:
@@ -352,10 +405,23 @@ class EventStreams:
                     )
                 continue
             self.manager._owner(listener.owner)
+            resume_entry = listener.resume.pop(channel, None)
             rules = [w for w in rules if self._current(w)]
             gap = False
             evicted = snapshot.get("evicted_through", 0)
             for rule in rules:
+                if (
+                    resume_entry is not None
+                    and resume_entry[0] == rule.epoch
+                    and resume_entry[1] < rule.position
+                ):
+                    # The saved position records what was handed to a
+                    # transport, not what the client received: a dead
+                    # connection can accept a send the client never sees.
+                    # Rewind to the last position the client confirmed so
+                    # this drain replays the difference. The retention and
+                    # epoch checks below still bound the rewind.
+                    rule.position = resume_entry[1]
                 if snapshot["epoch"] != rule.epoch:
                     gap = rule.truncated = True
                     rule.epoch, rule.position = snapshot["epoch"], _tip(snapshot)
@@ -372,7 +438,7 @@ class EventStreams:
                 self.manager._owner(listener.owner)
                 rules = [w for w in rules if self._current(w)]
             for line in snapshot["lines"]:
-                if self.closed:
+                if self.closed or listener.superseded:
                     return False
                 pending = [w for w in rules if w.position < line["sequence"]]
                 if not pending:
@@ -386,6 +452,12 @@ class EventStreams:
                         channel, snapshot, line, self.manager.clock
                     )
                     await send("event", {**event, "cursor": None})
+                    if listener.superseded:
+                        # A replacement connection owns delivery now. Leave
+                        # the saved position behind this event so the new
+                        # listener replays it rather than trusting a send
+                        # whose connection was just replaced.
+                        return False
                     self.manager._owner(listener.owner)
                     for rule in pending:
                         rule.position = line["sequence"]
@@ -395,23 +467,60 @@ class EventStreams:
                 else:
                     for rule in pending:
                         rule.position = line["sequence"]
+            if listener.superseded:
+                return False
             self._save(rules)
         return True
 
-    async def stream(self, owner, name, arguments, send):
+    async def stream(self, owner, name, arguments, send, cursor=None):
         self.manager._owner(owner)
         if name != EVENT_NAME:
             raise EventError(-32602, "Unknown event name")
         if self.closed or len(self.listeners) >= MAX_STREAMS:
             raise EventError(-32000, "Event stream unavailable")
+        # Validate the resume cursor before anything attaches so a malformed
+        # cursor fails the request instead of silently disabling replay.
+        resume = _parse_resume_cursor(cursor)
         inbox = None
-        if set(arguments) == {"inbox"}:
+        consumer = epoch = None
+        if "inbox" in arguments:
+            if not set(arguments) <= INBOX_ARGUMENT_KEYS:
+                raise EventError(-32602, "Invalid inbox stream arguments")
             _, inbox = self._key(owner, arguments["inbox"])
-            if any((s.owner, s.inbox) == (owner, inbox) for s in self.listeners):
-                raise EventError(-32602, "This inbox already has a listener")
+            if arguments.get("consumer") is not None:
+                consumer = _label(arguments["consumer"])
+            epoch = arguments.get("epoch")
+            if epoch is not None and (
+                isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+            ):
+                raise EventError(-32602, "Invalid stream epoch")
+            for existing in list(self.listeners):
+                if (existing.owner, existing.inbox) != (owner, inbox):
+                    continue
+                if existing.superseded:
+                    continue
+                # Replace-on-reconnect: a reconnect from the same logical
+                # consumer takes over the inbox immediately. The previous
+                # connection may be a corpse the transport has not reaped
+                # yet; waiting for it would strand every retry behind a
+                # registration that can no longer deliver. Anonymous
+                # attaches keep the historical one-listener rule, and a
+                # different identified consumer is never displaced.
+                identified = consumer is not None and (
+                    existing.consumer is None or existing.consumer == consumer
+                )
+                fresh = (
+                    epoch is None or existing.epoch is None or epoch >= existing.epoch
+                )
+                if not (identified and fresh):
+                    raise EventError(-32602, "This inbox already has a listener")
+                existing.superseded = True
+                existing.wake.set()
         else:
+            if resume:
+                raise EventError(-32602, "Resume cursor requires a named inbox")
             _validate(arguments)
-        listener = Listener(owner, inbox)
+        listener = Listener(owner, inbox, consumer=consumer, epoch=epoch, resume=resume)
         self.listeners.add(listener)
         try:
             direct = []
@@ -430,13 +539,13 @@ class EventStreams:
             await send("active", _activation(truncated=False))
             loop = asyncio.get_running_loop()
             heartbeat = loop.time() + HEARTBEAT_SECONDS
-            while not self.closed:
+            while not self.closed and not listener.superseded:
                 listener.wake.clear()
                 self.manager._owner(owner)
                 watches = self._watches(listener) if inbox is not None else direct
                 if not await self._drain(listener, watches, send):
                     break
-                if self.closed:
+                if self.closed or listener.superseded:
                     break
                 # A coalesced wake bounds memory even while the transport is slow.
                 # Periodic reconciliation also recovers a lost notification.
@@ -445,15 +554,20 @@ class EventStreams:
                     await listener.wake.wait()
                 finally:
                     timer.cancel()
-                if loop.time() >= heartbeat and not self.closed:
+                if (
+                    loop.time() >= heartbeat
+                    and not self.closed
+                    and not listener.superseded
+                ):
                     self.manager._owner(owner)
                     await send("heartbeat", {"cursor": None})
                     heartbeat = loop.time() + HEARTBEAT_SECONDS
-            error = (
-                {"code": -32603, "message": "Event service stopped"}
-                if self.closed
-                else {"code": -32024, "message": "Channel access revoked"}
-            )
+            if self.closed:
+                error = {"code": -32603, "message": "Event service stopped"}
+            elif listener.superseded:
+                error = {"code": -32025, "message": "Event stream superseded"}
+            else:
+                error = {"code": -32024, "message": "Channel access revoked"}
             await send("terminated", {"error": error})
         finally:
             self.listeners.discard(listener)
