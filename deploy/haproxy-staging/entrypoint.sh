@@ -19,8 +19,21 @@ LISTEN_PORT="${LISTEN_PORT:-8443}"
 BRIDGE_HOST="${BRIDGE_HOST:-weechat-mcp-staging.railway.internal}"
 
 umask 077
-printf '%s' "$TLS_PEM_B64" | base64 -d > /etc/haproxy/tls.pem
+# Tolerate whitespace introduced when the value was pasted into the
+# host's variable editor: strip ALL whitespace before decoding (the
+# base64 alphabet contains none). Log lengths only, never contents,
+# so a mangled paste is diagnosable from the service logs.
+printf '%s' "$TLS_PEM_B64" | tr -d '[:space:]' | base64 -d > /etc/haproxy/tls.pem || {
+    echo "entrypoint: TLS_PEM_B64 is not valid base64 (${#TLS_PEM_B64} chars)" >&2
+    exit 1
+}
 chmod 600 /etc/haproxy/tls.pem
+if ! grep -q 'BEGIN CERTIFICATE' /etc/haproxy/tls.pem \
+    || ! grep -q 'PRIVATE KEY' /etc/haproxy/tls.pem; then
+    echo "entrypoint: decoded TLS_PEM_B64 lacks a CERTIFICATE or PRIVATE KEY block" >&2
+    exit 1
+fi
+echo "entrypoint: TLS PEM decoded (${#TLS_PEM_B64} base64 chars, $(wc -c < /etc/haproxy/tls.pem) bytes)"
 
 sed -e "s/__LISTEN_PORT__/${LISTEN_PORT}/" \
     -e "s/__BRIDGE_HOST__/${BRIDGE_HOST}/" \
