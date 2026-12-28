@@ -1,10 +1,21 @@
 #!/bin/sh
 # Render the HAProxy config from environment and start HAProxy.
 #
-# Required env:
+# Required env (one of):
 #   TLS_PEM_B64   base64 of the combined PEM (certificate chain + key)
 #                 for the public staging hostname. Never logged.
+#   TLS_PEM_URL   URL to download the base64 bundle from at boot.
+#                 Takes precedence over TLS_PEM_B64 when both are set.
+#                 Exists because the host's dashboard paste path has
+#                 damaged this value in transit before: a URL is a
+#                 harmless string an operator can set without ever
+#                 handling the secret itself.
 # Optional env:
+#   TLS_PEM_B64_SHA256
+#                 expected SHA-256 of the downloaded bundle file
+#                 (only used with TLS_PEM_URL). Boot aborts on a
+#                 mismatch, so a wrong or truncated download can
+#                 never silently replace the known-good bundle.
 #   LISTEN_PORT   port HAProxy binds (default 8443). The Railway TCP
 #                 Proxy must be pointed at this same port.
 #   BRIDGE_HOST   private-networking name of the bridge service
@@ -13,7 +24,31 @@
 #                 (the PORT variable of the bridge service; required)
 set -eu
 
-: "${TLS_PEM_B64:?TLS_PEM_B64 is required (base64 combined cert+key PEM)}"
+if [ -n "${TLS_PEM_URL:-}" ]; then
+    # Fetch the bundle instead of trusting a pasted variable. Fail
+    # loudly on any download error; never fall back to a stale or
+    # partial file.
+    _bundle_tmp=$(mktemp)
+    if ! wget -q -O "$_bundle_tmp" "$TLS_PEM_URL"; then
+        echo "entrypoint: failed to download TLS bundle from TLS_PEM_URL" >&2
+        rm -f "$_bundle_tmp"
+        exit 1
+    fi
+    echo "entrypoint: TLS bundle downloaded from TLS_PEM_URL ($(wc -c < "$_bundle_tmp") bytes)"
+    if [ -n "${TLS_PEM_B64_SHA256:-}" ]; then
+        _bundle_sha=$(sha256sum "$_bundle_tmp" | cut -d' ' -f1)
+        if [ "$_bundle_sha" != "$TLS_PEM_B64_SHA256" ]; then
+            echo "entrypoint: bundle sha256 mismatch: expected $TLS_PEM_B64_SHA256, downloaded $_bundle_sha" >&2
+            rm -f "$_bundle_tmp"
+            exit 1
+        fi
+        echo "entrypoint: bundle sha256 verified"
+    fi
+    TLS_PEM_B64=$(cat "$_bundle_tmp")
+    rm -f "$_bundle_tmp"
+fi
+
+: "${TLS_PEM_B64:?TLS_PEM_B64 is required (base64 combined cert+key PEM), or set TLS_PEM_URL}"
 : "${BRIDGE_PORT:?BRIDGE_PORT is required (the bridge service PORT)}"
 LISTEN_PORT="${LISTEN_PORT:-8443}"
 BRIDGE_HOST="${BRIDGE_HOST:-weechat-mcp-staging.railway.internal}"

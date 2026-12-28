@@ -19,9 +19,16 @@ DNS-01, since the TCP proxy's assigned high port rules out HTTP-01).
    `staging-events-robustness`, **root directory**
    `deploy/haproxy-staging`. Name it `haproxy-staging`.
 2. Variables:
+   - `TLS_PEM_URL` — **preferred**: a URL the entrypoint downloads
+     the base64 bundle from at boot, so the secret itself never has
+     to be pasted into this dashboard (a previous paste arrived
+     damaged). Pair it with `TLS_PEM_B64_SHA256`, the expected
+     SHA-256 of the downloaded bundle file; boot aborts on a
+     mismatch. When set, it takes precedence over `TLS_PEM_B64`.
    - `TLS_PEM_B64` — base64 combined PEM for
      `codex-staging.vapid-toast.uk` (prepared alongside this proof;
      ask Muse for the current file location — never commit it).
+     Only needed when `TLS_PEM_URL` is unset.
    - `BRIDGE_PORT` — the `PORT` value of the existing
      `weechat-mcp-staging` service (see that service's Variables tab).
    - `BRIDGE_HOST` — optional, defaults to
