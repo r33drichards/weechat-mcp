@@ -57,9 +57,11 @@ class ListEventsParams(_EventParams):
 class StreamEventParams(_EventParams):
     name: str
     arguments: dict[str, Any]
-    # Inbox checkpoints belong to the authenticated owner on the bridge.
-    # A proxy can spell "start now" as either an absent cursor or explicit null.
-    cursor: None = None
+    # A stream client may present the last event position it actually
+    # received, per channel, so the bridge replays what a dead connection
+    # accepted but the client never saw. Absent or explicit null starts
+    # from the bridge's own saved watch positions.
+    cursor: str | None = Field(default=None, max_length=16384)
     max_age_ms: int | None = Field(default=None, alias="maxAgeMs", ge=0)
     heartbeat_ms: int | None = Field(default=None, alias="heartbeatMs", gt=0)
 
@@ -237,7 +239,9 @@ def install_event_protocol(
 
             principal = owner()
             try:
-                await streams.stream(principal, params.name, params.arguments, send)
+                await streams.stream(
+                    principal, params.name, params.arguments, send, cursor=params.cursor
+                )
                 return EventResult(_meta=meta)
             except EventError as error:
                 raise MCPError(error.code, error.message) from None

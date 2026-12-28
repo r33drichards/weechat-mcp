@@ -165,6 +165,36 @@ or digit, followed by letters, digits, periods, underscores or hyphens.
 An owner can save 100 watches across all inboxes. Each owner/inbox accepts one
 active listener. The server accepts up to 64 streams in total.
 
+### Reconnect, replacement and resume
+
+A stream client may identify its logical consumer by adding `consumer`
+(a label with the inbox grammar) and `epoch` (a non-negative integer it
+increments on every reconnect) to the inbox stream arguments. When a new
+stream attaches for an owner/inbox that already has a listener, the new
+connection **supersedes** the old one — the old stream is terminated with
+error `-32025` and the replacement takes over delivery immediately — when
+the new attach presents a consumer and either the old listener presented
+none or both present the same consumer, and the new epoch is not lower
+than the old one. An attach with no consumer, or from a different
+consumer, keeps the historical behaviour and fails with
+`This inbox already has a listener`. Replacement matters because a dead
+connection can linger as a registration long after its transport stopped
+delivering; without it, every reconnect retries behind the corpse.
+
+Saved watch positions record what was handed to a transport, which is
+not the same as what the client received. A client can therefore present
+its last received position as the `events/stream` `cursor`: a JSON object
+`{"channels":{"<channel_id>":{"epoch":"<native epoch>","seq":<sequence>}}}`
+naming, per channel, the newest event it actually saw. On attach, any
+watch whose saved position is ahead of the client's confirmed position
+(in the same native epoch) is rewound to that position for the first
+drain, so the difference is replayed before live delivery continues.
+Native retention and epoch checks still bound the rewind and report
+`truncated` as usual. A malformed cursor fails the request; a cursor is
+only meaningful with a named inbox. Delivery remains at least once:
+replayed events keep their stable `eventId`, so consumers should
+deduplicate on it.
+
 - Changes take effect on the open stream. Setting the same filter again keeps
   its cursor. A changed filter starts at the current channel tip and preserves
   the paused state. Set `enabled` to `true` in the toggle tool to resume from

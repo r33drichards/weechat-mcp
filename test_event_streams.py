@@ -2,6 +2,7 @@
 """Offline stream lifecycle, restart and MCP tool tests."""
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -365,6 +366,142 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.close()
         self.open()
         self.assertEqual(len(self.streams.list_watches("owner", "codex")), 1)
+
+    async def collect(self):
+        frames = asyncio.Queue()
+
+        async def send(phase, params):
+            frames.put_nowait((phase, params))
+
+        return frames, send
+
+    async def next_frame(self, frames, expected):
+        phase, params = await asyncio.wait_for(frames.get(), 3)
+        self.assertEqual(phase, expected)
+        return params
+
+    async def attach(self, arguments, send, cursor=None):
+        task = asyncio.create_task(
+            self.streams.stream("owner", EVENT_NAME, arguments, send, cursor=cursor)
+        )
+        self.tasks.append(task)
+        return task
+
+    async def test_same_consumer_reconnect_supersedes_stale_listener(self):
+        await self.streams.put("owner", "codex", "all", MESSAGES)
+        frames_a, send_a = await self.collect()
+        task_a = await self.attach(
+            {"inbox": "codex", "consumer": "codex-app", "epoch": 1}, send_a
+        )
+        await self.next_frame(frames_a, "active")
+        frames_b, send_b = await self.collect()
+        task_b = await self.attach(
+            {"inbox": "codex", "consumer": "codex-app", "epoch": 2}, send_b
+        )
+        await self.next_frame(frames_b, "active")
+        terminated = await self.next_frame(frames_a, "terminated")
+        self.assertEqual(terminated["error"]["code"], -32025)
+        await asyncio.wait_for(task_a, 3)
+        # Delivery belongs to the replacement connection only.
+        self.backend.message(1, "after takeover")
+        self.streams.notify(CHANNEL)
+        event = await self.next_frame(frames_b, "event")
+        self.assertEqual(event["data"]["text"], "after takeover")
+        self.assertTrue(frames_a.empty())
+        await self.stop(task_b)
+
+    async def test_other_or_anonymous_consumer_cannot_supersede(self):
+        frames_a, send_a = await self.collect()
+        task_a = await self.attach(
+            {"inbox": "codex", "consumer": "codex-app", "epoch": 1}, send_a
+        )
+        await self.next_frame(frames_a, "active")
+        for arguments in (
+            {"inbox": "codex", "consumer": "someone-else", "epoch": 2},
+            {"inbox": "codex"},
+            {"inbox": "codex", "consumer": "codex-app", "epoch": 0},
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(EventError):
+                await self.streams.stream("owner", EVENT_NAME, arguments, self.send)
+        self.assertFalse(task_a.done())
+        await self.stop(task_a)
+
+    async def test_identified_attach_supersedes_anonymous_listener(self):
+        task_a = await self.listen()
+        frames_b, send_b = await self.collect()
+        task_b = await self.attach(
+            {"inbox": "codex", "consumer": "codex-app", "epoch": 1}, send_b
+        )
+        await self.next_frame(frames_b, "active")
+        terminated = await self.receive("terminated")
+        self.assertEqual(terminated["error"]["code"], -32025)
+        await asyncio.wait_for(task_a, 3)
+        await self.stop(task_b)
+
+    async def test_resume_cursor_replays_what_the_client_never_saw(self):
+        await self.streams.put("owner", "codex", "all", MESSAGES)
+        task = await self.listen()
+        self.backend.message(1, "first")
+        self.backend.message(2, "second")
+        self.streams.notify(CHANNEL)
+        await self.receive("event")
+        await self.receive("event")
+        await self.stop(task)
+        # The bridge handed both events to the transport, so its saved watch
+        # position is 2. A client that only confirmed sequence 1 must be
+        # replayed sequence 2, and only sequence 2, on its next attach.
+        cursor = json.dumps({"channels": {CHANNEL: {"epoch": "epoch1", "seq": 1}}})
+        frames, send = await self.collect()
+        task = await self.attach(INBOX, send, cursor=cursor)
+        await self.next_frame(frames, "active")
+        replayed = await self.next_frame(frames, "event")
+        self.assertEqual(replayed["data"]["text"], "second")
+        self.assertEqual(replayed["data"]["message_id"], "epoch1:2")
+        self.backend.message(3, "third")
+        self.streams.notify(CHANNEL)
+        live = await self.next_frame(frames, "event")
+        self.assertEqual(live["data"]["text"], "third")
+        await self.stop(task)
+
+    async def test_resume_cursor_at_tip_replays_nothing(self):
+        await self.streams.put("owner", "codex", "all", MESSAGES)
+        self.backend.message(1, "seen")
+        task = await self.listen()
+        self.streams.notify(CHANNEL)
+        await self.receive("event")
+        await self.stop(task)
+        cursor = json.dumps({"channels": {CHANNEL: {"epoch": "epoch1", "seq": 1}}})
+        frames, send = await self.collect()
+        task = await self.attach(INBOX, send, cursor=cursor)
+        await self.next_frame(frames, "active")
+        self.backend.message(2, "new")
+        self.streams.notify(CHANNEL)
+        event = await self.next_frame(frames, "event")
+        self.assertEqual(event["data"]["text"], "new")
+        await self.stop(task)
+
+    async def test_resume_cursor_validation(self):
+        for cursor in (
+            "not-a-bridge-checkpoint",
+            json.dumps({"channels": {CHANNEL: {"epoch": "epoch1", "seq": -1}}}),
+            json.dumps({"channels": {CHANNEL: {"epoch": 7, "seq": 1}}}),
+            json.dumps({"channels": []}),
+        ):
+            with self.subTest(cursor=cursor), self.assertRaises(EventError):
+                await self.streams.stream(
+                    "owner", EVENT_NAME, INBOX, self.send, cursor=cursor
+                )
+        with self.assertRaises(EventError):
+            await self.streams.stream(
+                "owner",
+                EVENT_NAME,
+                MENTIONS,
+                self.send,
+                cursor=json.dumps(
+                    {"channels": {CHANNEL: {"epoch": "epoch1", "seq": 0}}}
+                ),
+            )
+        self.assertFalse(self.streams.listeners)
 
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
