@@ -1,0 +1,40 @@
+# HAProxy TLS terminator for the WeeChat bridge event stream (PRODUCTION).
+#
+# Purpose: carry the bridge's long-lived events/stream response over
+# Railway's TCP Proxy (raw TCP, no HTTP edge, no 900s request cap) with
+# TLS terminated here, one hop inside the project, then plain HTTP over
+# Railway private networking to the bridge's existing port.
+#
+# The timeouts below are the whole point of the exercise: they are set
+# explicitly, in hours, so this terminator can never become the new
+# 900-second cutter. HAProxy's `timeout tunnel` governs an established
+# stream; `timeout client`/`timeout server` are inactivity limits that
+# the bridge's 20-second heartbeats keep resetting in any case.
+global
+    log stdout format raw local0
+    maxconn 256
+
+defaults
+    mode http
+    log global
+    option httplog
+    timeout connect 10s
+    timeout http-request 30s
+    timeout http-keep-alive 5m
+    timeout client 4h
+    timeout server 4h
+    timeout tunnel 4h
+
+frontend tls_in
+    bind :__LISTEN_PORT__ ssl crt /etc/haproxy/tls.pem alpn http/1.1
+    default_backend bridge
+
+backend bridge
+    # The bridge's Host-header validation (DNS-rebinding protection)
+    # rejects the public production hostname with 421 Misdirected
+    # Request; present the bridge's own Railway hostname on the
+    # backend leg, which is proven to pass its validation.
+    http-request set-header Host weechat-mcp-codex-production.up.railway.app
+    # init-addr last,libc,none: do not fail startup if the private
+    # networking name is not resolvable yet; keep retrying DNS.
+    server bridge1 __BRIDGE_HOST__:__BRIDGE_PORT__ init-addr last,libc,none
