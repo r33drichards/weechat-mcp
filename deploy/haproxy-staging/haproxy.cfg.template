@@ -30,6 +30,11 @@ frontend tls_in
     default_backend bridge
 
 backend bridge
+    # The bridge's Host-header validation (DNS-rebinding protection)
+    # rejects the public staging hostname with 421 Misdirected
+    # Request; present the bridge's own Railway hostname on the
+    # backend leg, which is proven to pass its validation.
+    http-request set-header Host weechat-mcp-staging-production.up.railway.app
     # init-addr last,libc,none: do not fail startup if the private
     # networking name is not resolvable yet; keep retrying DNS.
     server bridge1 __BRIDGE_HOST__:__BRIDGE_PORT__ init-addr last,libc,none
