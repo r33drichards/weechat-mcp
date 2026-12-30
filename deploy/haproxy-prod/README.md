@@ -51,3 +51,37 @@ Host-header validation rejects the public hostname with 421).
    this path.
 5. The client-facing endpoint is then
    `https://codex.vapid-toast.uk:<assigned-port>/mcp`.
+
+## Certificate auto-renewal (refresh mode)
+
+The entrypoint can keep the certificate current by itself, so a
+renewal never needs a dashboard edit or a redeploy:
+
+- `TLS_PEM_URL` points at a **fixed** URL whose content the renewal
+  job replaces (a Cloudflare Worker + KV endpoint,
+  `https://certs.vapid-toast.uk/prod`; see
+  `~/workspace/cert-renewal/RUNBOOK.md`). The URL never changes when
+  the certificate rotates — only the bytes behind it do.
+- `TLS_BUNDLE_TOKEN` — bearer token the entrypoint presents when
+  fetching the URL (the endpoint is token-gated; the bundle contains
+  a private key and is never served anonymously).
+- `TLS_REFRESH_SECONDS` — when > 0, refresh mode is on: every N
+  seconds the entrypoint re-fetches the bundle and reloads HAProxy
+  **only** if the bundle changed AND passes full validation:
+  parses block-by-block, leaf not expiring within
+  `TLS_MIN_DAYS_LEFT` days (default 7), SAN contains exactly
+  `TLS_EXPECTED_HOSTNAME` (required in refresh mode), private key
+  matches the leaf, and the chain verifies against
+  `TLS_CA_BUNDLE` (default the image's public roots). Any failure
+  is logged with its reason and the running certificate keeps
+  serving. The reload is a master-worker SIGUSR2: new connections
+  get the new certificate, existing connections (the event stream)
+  drain on the old worker and are never cut.
+- In refresh mode `TLS_PEM_B64_SHA256` is ignored (with a warning):
+  a renewed bundle has a new hash by definition, so a static pin
+  and auto-renewal cannot coexist. With refresh off (the default),
+  behaviour is exactly the historical boot-only flow, pin included.
+
+Production values: `TLS_REFRESH_SECONDS=3600`,
+`TLS_EXPECTED_HOSTNAME=codex.vapid-toast.uk`,
+`TLS_MIN_DAYS_LEFT=7`.
