@@ -42,8 +42,10 @@
 #                 leaf expires within this many days (default 7),
 #                 so a nearly-dead cert is never rotated in.
 #   TLS_CA_BUNDLE path to the trust bundle for refresh-mode chain
-#                 verification (default the image's public roots,
-#                 /etc/ssl/certs/ca-certificates.crt).
+#                 verification (default /etc/haproxy/ca-bundle.crt:
+#                 the image's public roots plus the Let's Encrypt
+#                 staging intermediates, which the public bundle
+#                 does not carry; see staging-ca-anchors.pem).
 #   LISTEN_PORT   port HAProxy binds (default 8443). The Railway TCP
 #                 Proxy must be pointed at this same port.
 #   BRIDGE_HOST   private-networking name of the bridge service
@@ -56,7 +58,7 @@ LISTEN_PORT="${LISTEN_PORT:-8443}"
 BRIDGE_HOST="${BRIDGE_HOST:-weechat-mcp-staging.railway.internal}"
 TLS_REFRESH_SECONDS="${TLS_REFRESH_SECONDS:-0}"
 TLS_MIN_DAYS_LEFT="${TLS_MIN_DAYS_LEFT:-7}"
-TLS_CA_BUNDLE="${TLS_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+TLS_CA_BUNDLE="${TLS_CA_BUNDLE:-/etc/haproxy/ca-bundle.crt}"
 PEM_PATH=/etc/haproxy/tls.pem
 
 REFRESH_ON=0
